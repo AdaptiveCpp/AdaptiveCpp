@@ -11,9 +11,15 @@
 
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/common/settings.hpp"
+#include "hipSYCL/common/detail/native_path.hpp"
+
 
 #include <string>
 #include <fstream>
+#ifdef _WIN32
+#include <system_error>
+#include <windows.h>
+#endif
 
 namespace hipsycl {
 namespace common::settings {
@@ -21,7 +27,7 @@ namespace common::settings {
 namespace {
 
 std::unordered_map<std::string, std::string> parse_config_file(const std::string& filename){
-  std::ifstream file{filename};
+  std::ifstream file{native_path::from_utf8(filename).c_str()};
   std::unordered_map<std::string, std::string> result;
   if(file.is_open()) {
     std::string line;
@@ -46,6 +52,48 @@ void trim(std::string& str) {
 
 bool default_allocation_tracking = true;
 
+}
+
+#ifdef _WIN32
+std::optional<std::string> detail::get_path_environment_variable(const std::string& name) {
+  const auto wide_name = native_path::from_utf8(name);
+  std::wstring value(256, L'\0');
+  for(;;) {
+    SetLastError(ERROR_SUCCESS);
+    DWORD length = GetEnvironmentVariableW(wide_name.c_str(), value.data(),
+                                           static_cast<DWORD>(value.size()));
+    if(length == 0) {
+      DWORD error = GetLastError();
+      if(error == ERROR_ENVVAR_NOT_FOUND)
+        return std::nullopt;
+      if(error != ERROR_SUCCESS)
+        throw std::system_error(error, std::system_category());
+    }
+    if(length < value.size()) {
+      value.resize(length);
+      return native_path::to_utf8(value);
+    }
+    value.resize(length);
+  }
+}
+#endif
+
+bool try_retrieve_path_setting(const std::string& name, std::string& out) {
+#ifdef _WIN32
+  const auto key = detail::generate_configuration_identifier(name);
+  auto value = detail::get_path_environment_variable(key);
+  if(!value) {
+    const auto legacy_key = detail::generate_configuration_identifier(name, true);
+    value = detail::get_path_environment_variable(legacy_key);
+  }
+  if(value && !value->empty()) {
+    out = *value;
+    return true;
+  }
+  return settings_config_file::get().retrieve_setting(key, out);
+#else
+  return try_retrieve_settings_variable(name, out);
+#endif
 }
 
 bool get_default_enable_allocation_tracking() {

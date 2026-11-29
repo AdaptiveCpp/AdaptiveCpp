@@ -16,6 +16,8 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #else
+#include "hipSYCL/common/detail/native_path.hpp"
+#include <system_error>
 #include <windows.h>
 
 // Adapted from: https://stackoverflow.com/a/17387176
@@ -78,10 +80,18 @@ void *load_library(const std::string &filename, std::string &message) {
     }
   }
 #else
-  if (HMODULE handle = LoadLibraryExA(filename.c_str(), nullptr,
-                                      LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
+  std::wstring wide_filename;
+  try {
+    wide_filename = native_path::from_utf8(filename);
+  } catch(const std::system_error& e) {
+    message = "Could not convert UTF-8 library filename to UTF-16: " +
+        filename + ": " + e.what();
+    return nullptr;
+  }
+  if (HMODULE handle = LoadLibraryExW(wide_filename.c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
     return static_cast<void *>(handle);
-  } else if (HMODULE handle = LoadLibraryA(filename.c_str())) {
+  } else if (HMODULE handle = LoadLibraryW(wide_filename.c_str())) {
     return static_cast<void *>(handle);
   } else {
     DWORD errorCode = GetLastError();

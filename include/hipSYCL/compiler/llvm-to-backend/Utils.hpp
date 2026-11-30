@@ -461,7 +461,7 @@ inline void replaceLLVMIntrinsicsWithAcppBuiltins(llvm::Module& M) {
     // atan at least with LLVM 20 needs remapping
     IntrinsicMapping{"llvm.atan.f32", "__acpp_sscp_atan_f32"},
     IntrinsicMapping{"llvm.atan.f64", "__acpp_sscp_atan_f64"},
-    // sinh, cosh, tanh and atan2 not fine in LLVM 21
+    // LLVM21 emits sinh, cosh, tanh and atan2 IR directly, remap these
     IntrinsicMapping{"llvm.sinh.f32", "__acpp_sscp_sinh_f32"},
     IntrinsicMapping{"llvm.sinh.f64", "__acpp_sscp_sinh_f64"},
     IntrinsicMapping{"llvm.cosh.f32", "__acpp_sscp_cosh_f32"},

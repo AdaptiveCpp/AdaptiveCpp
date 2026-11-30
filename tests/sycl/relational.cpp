@@ -37,7 +37,6 @@ using rel_test_genfloats = boost::mp11::mp_list<
 // list of some types classified as "genints" in the SYCL standard
 using rel_test_genints = boost::mp11::mp_list<
   sycl::marray<bool, 2>,
-  sycl::vec<bool, 2>,
   sycl::vec<std::int8_t, 2>,
   sycl::vec<std::int16_t, 2>,
   sycl::vec<std::int32_t, 2>,

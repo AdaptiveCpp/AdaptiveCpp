@@ -13,8 +13,6 @@
 
 #include "builtin_config.hpp"
 
-#include <stddef.h>
-
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_x();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_y();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_z();
@@ -109,7 +107,7 @@ T __acpp_sscp_typed_get_global_linear_id() {
 }
 
 // Itanium-mangled manually so it also works when the host uses the MSVC ABI.
-extern "C" size_t _Z35__spirv_BuiltInLocalInvocationIndexv();
+extern "C" __acpp_uint64 _Z35__spirv_BuiltInLocalInvocationIndexv();
 
 extern "C" bool __acpp_sscp_jit_reflect_knows_ocl_target_prefers_builtin_id_variables();
 extern "C" bool __acpp_sscp_jit_reflect_ocl_target_prefers_builtin_id_variables();

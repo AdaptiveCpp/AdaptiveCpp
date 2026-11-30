@@ -720,7 +720,7 @@ HIPSYCL_BUILTIN bool __acpp_isunordered(T x, T y) noexcept
 template<class T>
 HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
 {
-    if constexpr (detail::is_sycl_marray<T>::value) {
+    if constexpr (detail::is_marray<T>::value) {
         return __acpp_all_of(x.begin(), x.end(), [](bool val) { return val; });
     } else {
         bool all_msb_set = true;
@@ -737,7 +737,7 @@ HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
 template<class T>
 HIPSYCL_BUILTIN auto __acpp_any(T x) noexcept
 {
-    if constexpr (detail::is_sycl_marray<T>::value) {
+    if constexpr (detail::is_marray<T>::value) {
         return __acpp_any_of(x.begin(), x.end(), [](bool val) { return val; });
     } else {
         bool no_msb_set = true;

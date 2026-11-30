@@ -170,6 +170,15 @@ namespace hipsycl::sycl::detail {
       return static_cast<half>(ret);
     }
   };
+
+  template <typename T>
+  struct is_marray : std::false_type {};
+  
+  template <typename DataT, std::size_t NumElements>
+  struct is_marray<marray<DataT, NumElements>> : std::true_type {};
+  
+  template <typename T>
+  inline constexpr bool is_marray_v = is_marray<std::remove_cv_t<T>>::value;
 }
 
 #endif

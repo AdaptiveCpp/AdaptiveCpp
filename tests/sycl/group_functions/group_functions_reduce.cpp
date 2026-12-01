@@ -12,16 +12,14 @@
 #include "../sycl_test_suite.hpp"
 #include "group_functions.hpp"
 
+#include <sycl/sycl.hpp>
+#include <numeric>
+
 #ifdef HIPSYCL_ENABLE_GROUP_ALGORITHM_TESTS
 
 BOOST_FIXTURE_TEST_SUITE(group_functions_tests, reset_device_fixture)
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_mul, T, test_types) {
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
   const size_t elements_per_thread = 1;
   const auto   data_generator      = [](std::vector<T> &v, size_t local_size,
                                  size_t global_size) {
@@ -56,21 +54,16 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_mul, T, test_types) {
       }
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce, T, test_types) {
   SKIP_IF_MOLTENVK(sycl::device{})
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
 
   const size_t elements_per_thread = 1;
   const auto   data_generator      = [](std::vector<T> &v, size_t local_size,
@@ -106,9 +99,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce, T, test_types) {
       }
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -139,21 +132,16 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce, T, test_types) {
       }
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_ptr, T, test_types) {
   SKIP_IF_MOLTENVK(sycl::device{})
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
 
   const size_t elements_per_thread = 3;
   const auto   data_generator      = [](std::vector<T> &v, size_t local_size,
@@ -194,10 +182,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_ptr, T, test_types) {
       }
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -233,10 +221,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_ptr, T, test_types) {
       }
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
@@ -279,7 +267,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(sub_group_reduce, T, test_types) {
         }
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
 
@@ -309,7 +297,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(sub_group_reduce, T, test_types) {
         }
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
   }
@@ -344,9 +332,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_min, T, test_types) {
         }
       }
     };
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
   } else {
     BOOST_TEST_MESSAGE("Skipping group_reduce_min for non-scalar type");
@@ -382,9 +370,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_max, T, test_types) {
         }
       }
     };
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
   } else {
     BOOST_TEST_MESSAGE("Skipping group_reduce_max for non-scalar type");
@@ -392,12 +380,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_max, T, test_types) {
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_and, T, test_types) {
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
-
   const size_t elements_per_thread = 1;
   if constexpr(std::is_integral_v<detail::elementType<T>>) {
     const auto data_generator = [](std::vector<T> &v, size_t local_size, size_t global_size) {
@@ -428,9 +410,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_and, T, test_types) {
         }
       }
     };
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   } else {
     BOOST_TEST_MESSAGE("Skipping group_reduce_bit_and for non-integer type");
@@ -439,11 +421,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_and, T, test_types) {
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_or, T, test_types) {
   SKIP_IF_MOLTENVK(sycl::device{})
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
 
   const size_t elements_per_thread = 1;
   if constexpr(std::is_integral_v<detail::elementType<T>>) {
@@ -475,9 +452,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_or, T, test_types) {
         }
       }
     };
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   } else {
     BOOST_TEST_MESSAGE("Skipping group_reduce_bit_or for non-integer type");
@@ -486,11 +463,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_or, T, test_types) {
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_xor, T, test_types) {
   SKIP_IF_MOLTENVK(sycl::device{})
-  if (sycl::device{}.get_backend() == sycl::backend::vk &&
-      !std::is_scalar_v<T>) {
-    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
-    return;
-  }
 
   const size_t elements_per_thread = 1;
   if constexpr(std::is_integral_v<detail::elementType<T>>) {
@@ -520,15 +492,89 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_bit_xor, T, test_types) {
         }
       }
     };
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   } else {
     BOOST_TEST_MESSAGE("Skipping group_reduce_bit_xor for non-integer type");
   }
 }
 
+template <typename T, typename BinaryOperation>
+void test_joint_reduce_min_max() {
+  SKIP_IF_MOLTENVK(sycl::device{})
+
+  if constexpr (std::is_arithmetic_v<T>) {
+    sycl::queue q;
+    if constexpr (std::is_same_v<T, double>) {
+      if (!q.get_device().has(sycl::aspect::fp64))
+        return;
+    }
+    constexpr size_t group_size = 128;
+    constexpr size_t N = 20;
+
+    std::vector<T> host_in(N);
+    T *dev_in = sycl::malloc_device<T>(N, q);
+    T *dev_out = sycl::malloc_device<T>(1, q);
+
+    auto run_and_check = [&](T expected) {
+      T host_out{};
+      q.copy(host_in.data(), dev_in, N).wait();
+      q.parallel_for(sycl::nd_range<1>{{group_size}, {group_size}},
+                     [=](sycl::nd_item<1> it) {
+                       *dev_out =
+                           sycl::joint_reduce(it.get_group(), dev_in,
+                                              dev_in + N, BinaryOperation{});
+                     })
+          .wait_and_throw();
+      q.copy(dev_out, &host_out, 1).wait();
+      BOOST_TEST(host_out == expected);
+    };
+
+    for (size_t i = 0; i < N; ++i) {
+      // Do not include 0 in the test data
+      T val = i + 1;
+      host_in[i] = std::is_signed_v<T> ? -val : val;
+    }
+    run_and_check(std::accumulate(host_in.begin() + 1, host_in.end(),
+                                  host_in[0], BinaryOperation{}));
+
+    if constexpr (std::is_floating_point_v<T>) {
+#if !defined(__FINITE_MATH_ONLY__) || (__FINITE_MATH_ONLY__ == 0)
+      constexpr T inf = std::is_same_v<BinaryOperation, sycl::minimum<T>>
+                            ? std::numeric_limits<T>::infinity()
+                            : -std::numeric_limits<T>::infinity();
+#else
+      constexpr T inf = std::is_same_v<BinaryOperation, sycl::minimum<T>>
+                            ? std::numeric_limits<T>::max()
+                            : std::numeric_limits<T>::lowest();
+#endif
+      std::fill(host_in.begin(), host_in.end(), inf);
+      run_and_check(inf);
+    }
+
+    // Regression test for
+    // https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2300 Make sure that
+    // float reduction does not loose precision
+    std::fill(host_in.begin(), host_in.end(), 2.6f);
+    T expected = std::accumulate(host_in.begin(), host_in.end(), host_in[0],
+                                 BinaryOperation{});
+    run_and_check(expected);
+    sycl::free(dev_in, q);
+    sycl::free(dev_out, q);
+  }
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_ptr_min, T, test_types) {
+  test_joint_reduce_min_max<T, sycl::minimum<T>>();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(group_reduce_ptr_max, T, test_types) {
+  test_joint_reduce_min_max<T, sycl::maximum<T>>();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif
+

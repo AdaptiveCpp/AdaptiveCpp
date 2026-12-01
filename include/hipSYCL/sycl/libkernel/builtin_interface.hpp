@@ -724,7 +724,12 @@ template<class T>
 HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
 {
     if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
-        return __acpp_all_of(x.begin(), x.end(), [](bool val) { return val; });
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (!x[i]) {
+                return false;
+            }
+        }
+        return true;
     } else {
         bool all_msb_set = true;
         for (size_t i = 0; i < T::size(); ++i) {
@@ -741,7 +746,12 @@ template<class T>
 HIPSYCL_BUILTIN auto __acpp_any(T x) noexcept
 {
     if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
-        return __acpp_any_of(x.begin(), x.end(), [](bool val) { return val; });
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (x[i]) {
+                return true;
+            }
+        }
+        return false;
     } else {
         bool no_msb_set = true;
         for (size_t i = 0; i < T::size(); ++i) {

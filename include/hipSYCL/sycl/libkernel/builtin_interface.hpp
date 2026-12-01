@@ -27,10 +27,10 @@
 #endif
 
 namespace hipsycl {
+namespace sycl {
 
 template<typename DataT, std::size_t NumElements> class marray; // forward declaration
 
-namespace sycl {
 namespace detail {
 
 

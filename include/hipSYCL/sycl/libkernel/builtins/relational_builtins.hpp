@@ -125,7 +125,7 @@ static_assert(is_valid_relational_signed_integer_scalar<int64_t>::value);
 
 template<typename T>
 struct is_valid_relational_integer
-    : std::bool_constant<is_sycl_marray_v<T> ? std::is_same_v<builtin_input_element_t<T>, bool>
+    : std::bool_constant<is_marray_v<T> ? std::is_same_v<builtin_input_element_t<T>, bool>
                                              : is_valid_relational_signed_integer_scalar<
                                                    builtin_input_element_t<T>>::value>
 {};
@@ -151,7 +151,7 @@ struct is_valid_relational_integer
     HIPSYCL_BUILTIN \
         std::enable_if_t<detail::builtin_inputs_are_compatible_v<Gen1> \
                              && detail::builtin_input_is_nonscalar_v<Gen1> && tester<Gen1>::value, \
-                         std::conditional_t<detail::is_sycl_marray_v<Gen1>, bool, int>> \
+                         std::conditional_t<detail::is_marray_v<Gen1>, bool, int>> \
         builtin_name(Gen1 x) noexcept \
     { \
         return builtin_func(x); \

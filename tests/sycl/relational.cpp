@@ -38,6 +38,11 @@ using rel_test_genfloats = boost::mp11::mp_list<
   sycl::vec<double, 16>>;
 
 // list of types classified as "genints" in the SYCL standard (excluding deprecated overload 2)
+template<typename DT, typename Dim>
+using make_rel_genint = std::conditional_t<
+  std::is_same_v<DT, bool>,
+  sycl::marray<bool, Dim::value>,
+  sycl::vec<DT, Dim::value>>;
 using rel_test_genints = boost::mp11::mp_product<
   make_rel_genint,
   boost::mp11::mp_list<bool, std::int8_t, std::int16_t, std::int32_t, std::int64_t>,

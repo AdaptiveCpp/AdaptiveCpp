@@ -130,17 +130,6 @@ struct is_sycl_vec<sycl::vec<T, N, VectorStorage>> : std::true_type
 template<typename T>
 inline constexpr bool is_sycl_vec_v = is_sycl_vec<std::remove_cv_t<T>>::value;
 
-template<typename T>
-struct is_sycl_marray : std::false_type
-{};
-
-template<typename T, std::size_t N> // size_t vs sycl::vec using int
-struct is_sycl_marray<sycl::marray<T, N>> : std::true_type
-{};
-
-template<typename T>
-inline constexpr bool is_sycl_marray_v = is_sycl_marray<std::remove_cv_t<T>>::value;
-
 inline uint32_t get_subgroup_size(const sycl::queue& q) {
   auto sizes = q.get_device().get_info<sycl::info::device::sub_group_sizes>();
   assert(sizes.size() > 0);

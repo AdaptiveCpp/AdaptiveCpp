@@ -27,6 +27,9 @@
 #endif
 
 namespace hipsycl {
+
+template<typename DataT, std::size_t NumElements> class marray; // forward declaration
+
 namespace sycl {
 namespace detail {
 
@@ -720,7 +723,7 @@ HIPSYCL_BUILTIN bool __acpp_isunordered(T x, T y) noexcept
 template<class T>
 HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
 {
-    if constexpr (is_marray<T>::value) {
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
         return __acpp_all_of(x.begin(), x.end(), [](bool val) { return val; });
     } else {
         bool all_msb_set = true;
@@ -737,7 +740,7 @@ HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
 template<class T>
 HIPSYCL_BUILTIN auto __acpp_any(T x) noexcept
 {
-    if constexpr (is_marray<T>::value) {
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
         return __acpp_any_of(x.begin(), x.end(), [](bool val) { return val; });
     } else {
         bool no_msb_set = true;

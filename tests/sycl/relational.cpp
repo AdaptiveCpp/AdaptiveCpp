@@ -37,12 +37,16 @@ using rel_test_genfloats = boost::mp11::mp_list<
   sycl::vec<double, 8>,
   sycl::vec<double, 16>>;
 
-// list of some types classified as "genints" in the SYCL standard
-using rel_test_genints = boost::mp11::mp_list<sycl::marray<bool, 2>,
-                                              sycl::vec<std::int8_t, 2>,
-                                              sycl::vec<std::int16_t, 2>,
-                                              sycl::vec<std::int32_t, 2>,
-                                              sycl::vec<std::int64_t, 2>>;
+// list of types classified as "genints" in the SYCL standard (excluding deprecated overload 2)
+using rel_test_genints = boost::mp11::mp_product<
+  make_rel_genint,
+  boost::mp11::mp_list<bool, std::int8_t, std::int16_t, std::int32_t, std::int64_t>,
+  boost::mp11::mp_list<
+    std::integral_constant<int, 2>,
+    std::integral_constant<int, 3>,
+    std::integral_constant<int, 4>,
+    std::integral_constant<int, 8>,
+    std::integral_constant<int, 16>>>;
 
 namespace {
 

@@ -12,6 +12,23 @@ We need to pass `-long-vector` to clspv to avoid generating `Vector16`
 capability instructions which aren't supported. See clspv Github
 [issue 1573](https://github.com/google/clspv/issues/1573).
 
+## Math Builtin Precision
+
+The precision of SYCL builtin functions on device is implementation (backend
+specification) defined. As the `clspv` tool operates in the context of OpenCL
+builtins, it is the ULP requirements of the OpenCL builtins which it enforces.
+These precision guarantees can not always be guaranteed using the extend
+[GLSL.std.450](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.pdf)
+instructions that provide the math builtins in Vulkan SPIR-V, and as a result
+clspv will fall back to providing a software implementation in some cases.
+
+As the Vulkan backend does not need to be constrained by the OpenCL builtin
+precision requirements we can opt into the faster, but less precision, GLSL.std.450
+builtins. We do this on a per-builtin basis with `--use-native-builtins` to exert fine grained
+control over the exact builtins. `rsqrt` is currently the only builtin passed here to force
+the use of the `inversesqrt` instruction rather than a `1.0 / sqrt()` emulation, as
+the divide can cause a measurable performance impact.
+
 ## Generic Address Space
 
 One of the main challenge with the Vulkan backend is finding a way to

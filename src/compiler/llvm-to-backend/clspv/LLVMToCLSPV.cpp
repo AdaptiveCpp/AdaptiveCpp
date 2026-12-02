@@ -308,6 +308,7 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
                                       "-spv-version=1.5",
                                       "--arch=spir64",
                                       "-long-vector",
+                                      "--use-native-builtins=rsqrt",
                                       "-o=" + OutputFileName};
 
   // Workaround for the Qualcomm Adreno driver on Android that struggles to

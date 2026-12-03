@@ -171,3 +171,8 @@ jobs:
       run: |
         cd ${GITHUB_WORKSPACE}/build/tests-sscp
         ACPP_VISIBILITY_MASK="vk" ninja check-sscp
+
+    - name: run lit Vulkan backend tests
+      run: |
+        cd ${GITHUB_WORKSPACE}/build/tests-sscp
+        ACPP_VISIBILITY_MASK="vk" ninja check-vk

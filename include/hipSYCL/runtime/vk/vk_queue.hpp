@@ -21,6 +21,7 @@
 #include "hipSYCL/runtime/vk/vk_profiling.hpp"
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vulkan/vulkan_raii.hpp>
 
 namespace hipsycl {
@@ -85,14 +86,40 @@ public:
       std::size_t *arg_sizes, std::size_t num_args,
       const kernel_configuration &config) override;
 
-private:
-  // Helper functions
-  vk::CommandBuffer begin_command_buffer();
-  void end_command_buffer(vk::CommandBuffer &cmd_buf);
-  vk::CommandBuffer get_command_buffer();
-  void retire_finished_cmd_bufs();
+  // Submits the currently open, batched command buffer (if any) to the
+  // queue. Safe to call when no batch is open (no-op). Must be called
+  // before anything (semaphore wait on the host, or on another queue)
+  // observes a signal value that is part of an in-flight batch, otherwise
+  // that wait can never be satisfied.
+  void flush();
 
-  void submit_command_buffer(vk::CommandBuffer &cmd_buf);
+  // Like flush(), but only actually flushes if `signal_val` could still be
+  // sitting unsubmitted in the currently open batch (i.e. is strictly
+  // greater than the timeline value the open batch started at). Otherwise
+  // `signal_val` is guaranteed to already have been submitted by an
+  // earlier flush, and this is a no-op.
+  void flush_value(uint64_t signal_val);
+
+private:
+  // Get a command-buffer ready to append a user command to, opening a new
+  // batch if none is open.
+  // `isolated` requests a command buffer that is not shared with other
+  // operations: any currently open batch is flushed first, and the batch is
+  // submitted by the matching end_command() rather than being left open for
+  // further operations to join.
+  vk::CommandBuffer begin_command(bool isolated = false);
+
+  // Appends any follow-up commands to the command-buffer required after the
+  // user command, then submits the batch (see flush()) if it was begun
+  // isolated or has reached the configured batch size. Otherwise the batch is
+  // left open for the next operation. Must pair with begin_command().
+  void end_command();
+
+  // Get an empty command-buffer from the list of command-buffers the queue owns
+  vk::CommandBuffer get_command_buffer();
+
+  // Cleanups objects for commands which have already completed.
+  void retire_finished_cmd_bufs();
 
   vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
                                            std::size_t size);
@@ -140,7 +167,48 @@ private:
   // application, that the next submission has to wait on
   std::vector<sycl::ext::acpp::vk_event_native_handle> _wait_deps;
   worker_thread _host_worker;
-  mutable std::mutex _mutex;
+
+  // Guards all command-buffer batching state below (and the command
+  // buffer pool), across the whole duration of an operation (not just
+  // individual bookkeeping updates): with batching, a command buffer may
+  // stay open (partially recorded) across multiple calls, and dag_manager
+  // can wait on / garbage-collect submitted nodes from a dedicated
+  // background thread concurrently with new submissions or an
+  // explicit wait() on another  thread.
+  //
+  // Recursive so that a cross-queue dependency resolved while
+  // already holding this queue's own lock (the cyclic-dependency case
+  // flush() guards against) does not deadlock against itself.
+  mutable std::recursive_mutex _mutex;
+
+  // State of the command-buffer currently being recorded into, if any.
+  struct cmd_batch {
+    vk::CommandBuffer cmd_buf = nullptr;
+    std::size_t op_count = 0;
+    // Timeline value the queue was at when the batch was opened.
+    uint64_t wait_value = 0;
+    // Set by begin_command(isolated), the batch is submitted by end_command().
+    bool isolated = false;
+
+    bool is_open() const { return static_cast<bool>(cmd_buf); }
+    bool is_full(std::size_t limit) const {
+      return limit != 0 && op_count >= limit;
+    }
+    // Whether `signal_val` could still be unsubmitted in this batch.
+    bool may_contain(uint64_t signal_val) const {
+      return is_open() && signal_val > wait_value;
+    }
+    // Marks the batch closed and returns its command buffer.
+    vk::CommandBuffer close() {
+      op_count = 0;
+      isolated = false;
+      return std::exchange(cmd_buf, nullptr);
+    }
+  };
+
+  // Configurable via env var. 0 means unlimited.
+  std::size_t _cmd_batch_size_limit = 1;
+  cmd_batch _batch;
 
   // Members for SSCP
   vk_sscp_code_object_invoker _sscp_invoker;

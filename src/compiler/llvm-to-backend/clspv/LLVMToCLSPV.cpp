@@ -253,6 +253,28 @@ bool LLVMToCLSPVTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
     }
   }
 
+  // Remove the 'EnableSplitLTOUnit' module flag, which is emitted when
+  // compiling with -flto=thin. clspv's builtin libraries have it set to a
+  // different value, causing module linking errors inside clspv.
+  llvm::SmallVector<llvm::MDNode *, 8> KeptFlags;
+  bool RemovedFlag = false;
+  for (llvm::MDNode *Flag : ModFlags->operands()) {
+    auto *Name = Flag->getNumOperands() > 1
+                     ? llvm::dyn_cast<llvm::MDString>(Flag->getOperand(1))
+                     : nullptr;
+    if (Name && Name->getString() == "EnableSplitLTOUnit") {
+      RemovedFlag = true;
+      continue;
+    }
+    KeptFlags.push_back(Flag);
+  }
+  if (RemovedFlag) {
+    ModFlags->clearOperands();
+    for (llvm::MDNode *Flag : KeptFlags) {
+      ModFlags->addOperand(Flag);
+    }
+  }
+
   return true;
 }
 

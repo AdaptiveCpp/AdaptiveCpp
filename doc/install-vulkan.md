@@ -148,6 +148,51 @@ can be used. Optionally setting a individual device, for example in the output a
 `ACPP_VISIBILITY_MASK=vk:0` would select the "AMD Radeon Graphics" Vulkan device
 `ACPP_VISIBILITY_MASK=vk:1` would select the `llvmpipe` Vulkan device.
 
+### Command-buffer batching
+
+By default the Vulkan backend records every kernel launch, memcpy and fill
+into its own `VkCommandBuffer` and submits it on its own with
+`vkQueueSubmit`. Each submission has to wait on the timeline semaphore
+value of the previous one, so this has a fixed overhead per
+operation that shows up most clearly in code with many small and/or
+dependent operations (e.g. a 1000-iteration dependent-kernel loop, or a
+breadth-first search over a large graph).
+
+Set the `ACPP_RT_VK_CMD_BATCH_SIZE` environment variable to record
+several consecutive operations into a single command buffer/submission instead, separated by a
+`vkCmdPipelineBarrier` rather than a full semaphore round trip:
+
+```sh
+# Batch up to 16 operations per command buffer
+$ ACPP_RT_VK_CMD_BATCH_SIZE=16 ./my_app
+
+# Batch everything up to the next blocking point (queue::wait(), a
+# profiled operation, a host-staged copy, or a cross-queue dependency)
+$ ACPP_RT_VK_CMD_BATCH_SIZE=0 ./my_app
+```
+
+The default, `ACPP_RT_VK_CMD_BATCH_SIZE=1`, disables batching and is
+identical to the one-operation-per-submission behavior described above.
+There is no single batch size that performs best across all applications,
+so this is intentionally left for the user to tune:
+
+* Applications with long runs of dependent kernels/copies between
+  synchronization points benefit the most from large or unbounded (`0`)
+  batch size since there is little added latency risk as nothing is
+  waiting on  intermediate results.
+* Applications that already synchronize frequently see a smaller benefit
+  to batching, since each `wait()` forces a flush and the fixed cost
+  of that specific round trip cannot be batched away. A small, bounded
+  batch size (e.g. `4`-`16`) is usually a safer starting point here, so
+  that unrelated operations are not held back unnecessarily long waiting
+  to be batched together.
+* Profiled operations (`sycl::queue` constructed with
+  `property::queue::enable_profiling`), copies that need a temporary
+  staging buffer (any copy where the host or device pointer is not an
+  existing Vulkan allocation), and the non-4-byte-aligned `memset`
+  fallback are always submitted as their own, unbatched command buffer,
+  regardless of this setting, since their correctness relies on the
+  existing one-command-buffer-per-operation synchronization.
 
 ## Limitations
 
@@ -467,11 +512,35 @@ single queue to tie to the logical device. All `sycl::queue` objects created map
 to that single queue, but each have control over their own command-buffers to use
 with that queue.
 
-Each queue submission is in it's own command-buffer, recorded with a single-submit bit.
-And incrementing a timeline semaphore owned by the queue such that the submission depends
-on the previous submission and the signal value can be used to identify the command.
-This combination of a signal value and queue uniquely identifying a command leads them
-to the implementation basis of the event class.
+Each queue submission is recorded into a command-buffer, with a signal value
+assigned on an incrementing timeline semaphore owned by the queue, which is
+used to identify when the command completes and forms the implementation
+basis of the event class.
+
+By default (`ACPP_RT_VK_CMD_BATCH_SIZE=1`) each operation gets its own
+command-buffer, recorded with a single-submit bit, and is submitted with
+`vkQueueSubmit` immediately, waiting on the signal value of the previous
+submission. If `ACPP_RT_VK_CMD_BATCH_SIZE` requests batching, several
+consecutive operations are instead recorded into the same, still-open
+command-buffer (separated by a `vkCmdPipelineBarrier` rather than a
+semaphore wait/signal round trip), and only actually ended and submitted
+once the configured batch size is reached or a blocking operation (a
+`wait()`, a profiled operation, a host-staged copy, or a cross-queue
+dependency) forces a flush. Every operation still gets its own timeline
+value when it is recorded, regardless of whether its batch has been
+submitted yet. Since timeline semaphores support waiting for the counter
+to reach or pass a target value. so an event for an operation still sitting
+in an open batch is satisfied once that batch's last operation is
+signalled.
+
+A cross-queue or cross-device dependency is implemented by adding the
+producer's timeline semaphore and target value as an extra wait to the
+consumer's next `vkQueueSubmit`. With batching enabled, recording such a
+dependency always flushes the consumer's currently open batch first. So
+the wait only gates a fresh batch, not operations recorded before the
+dependency was known. Before the actual submission, batching makes sure the
+producer's own batch containing that target value has actually been
+submitted, otherwise the wait could never be satisfied.
 
 #### Host Threads
 

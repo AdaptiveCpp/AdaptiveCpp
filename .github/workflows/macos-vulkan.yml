@@ -119,3 +119,11 @@ jobs:
         PATH=$(brew --prefix llvm@19)/bin:$PATH \
         ACPP_VISIBILITY_MASK="vk" \
         ninja check-sscp
+
+    - name: run lit Vulkan backend tests
+      run: |
+        cd ${GITHUB_WORKSPACE}/build/tests-sscp
+
+        PATH=$(brew --prefix llvm@19)/bin:$PATH \
+        ACPP_VISIBILITY_MASK="vk" \
+        ninja check-vk

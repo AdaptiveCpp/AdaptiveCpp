@@ -202,6 +202,12 @@ bool LLVMToCLSPVTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
     }
   }
 
+  // Must run before the calling convention loop below: the replacement
+  // builtins are defined as spir_func, so the new declarations and calls
+  // need the same calling convention.
+  replaceLLVMModfWithAcppBuiltins(M);
+  replaceFRemWithAcppBuiltins(M);
+
   for (auto &F : M) {
     if (F.getCallingConv() != llvm::CallingConv::SPIR_KERNEL) {
       // All functions must be marked as spir_func

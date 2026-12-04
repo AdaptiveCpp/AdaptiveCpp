@@ -103,7 +103,7 @@ private:
                                               unsigned size,
                                               vk::DeviceAddress src_ptr);
 
-  void cleanup_staging_buffers(vk_staging_allocation temp_allocs, unsigned size,
+  void cleanup_staging_buffers(vk_staging_allocation temp_allocs, std::size_t size,
                                vk::DeviceAddress dst_ptr);
 
   // Members for tracking backend device

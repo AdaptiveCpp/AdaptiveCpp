@@ -524,6 +524,100 @@ BOOST_AUTO_TEST_CASE(memset) {
 
   sycl::free(mem, q);
 }
+
+BOOST_AUTO_TEST_CASE(memset_device_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t test_size = 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+  for (std::size_t i = 0; i < test_size; ++i)
+    initial_data[i] = static_cast<unsigned char>(0x40 + i);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } test_cases[] = {{4, 1, 0x5a},
+                    {4, 2, 0xa5},
+                    {4, 3, 0x12a5},
+                    {4, 12, 0x12a5},
+                    {8, 7, -2},
+                    {8, 12, -2},
+                    {1, 4, 0x5a},
+                    {2, 8, 0x12a5},
+                    {3, 5, -2},
+                    {4, 0, 0xa5},
+                    {3, 0, 0x5a}};
+
+  for (const auto &test : test_cases) {
+    BOOST_TEST_CONTEXT("offset=" << test.offset << ", size=" << test.num_bytes
+                                 << ", value=" << test.value) {
+      q.memcpy(mem, initial_data.data(), test_size);
+      q.memset(mem + test.offset, test.value, test.num_bytes);
+      q.memcpy(host_mem.data(), mem, test_size);
+      q.wait_and_throw();
+
+      for (std::size_t i = 0; i < test_size; ++i) {
+        const unsigned char expected =
+            i >= test.offset && i < test.offset + test.num_bytes
+                ? static_cast<unsigned char>(test.value)
+                : initial_data[i];
+        BOOST_TEST_CONTEXT("byte=" << i) {
+          BOOST_TEST(host_mem[i] == expected);
+        }
+      }
+    }
+  }
+
+  sycl::free(mem, q);
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
+  sycl::queue q;
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t test_size = 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected = initial_data;
+  std::vector<unsigned char> host_mem(test_size);
+  auto dependency = q.memcpy(mem, initial_data.data(), test_size);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } operations[] = {
+      {4, 24, 0x12a5}, {5, 11, 0x3c}, {7, 8, -2}, {12, 7, 0x6b}};
+
+  // Overlap fills without host waits; every pattern survives in the final data.
+  for (const auto &op : operations) {
+    dependency = q.memset(mem + op.offset, op.value, op.num_bytes, dependency);
+    for (std::size_t i = op.offset; i < op.offset + op.num_bytes; ++i)
+      expected[i] = static_cast<unsigned char>(op.value);
+  }
+  q.memcpy(host_mem.data(), mem, test_size, dependency).wait_and_throw();
+
+  for (std::size_t i = 0; i < test_size; ++i) {
+    BOOST_TEST_CONTEXT("byte=" << i) {
+      BOOST_TEST(host_mem[i] == expected[i]);
+    }
+  }
+
+  sycl::free(mem, q);
+}
+
 BOOST_AUTO_TEST_CASE(prefetch) {
   sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
   if (!q.get_device().has(sycl::aspect::usm_shared_allocations))

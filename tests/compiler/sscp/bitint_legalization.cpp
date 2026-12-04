@@ -9,7 +9,8 @@
 // Non-power-of-two integers need legalization on some backends (e.g. Metal)
 // Compare device and host results for the same code
 // On Metal i96 is promoted to i128, which only supports bitwise operations,
-// shifts by multiples of 32 and comparisons, so the i96 cases stick to those
+// shifts by multiples of 32, lshr by any constant and comparisons, so the i96
+// cases stick to those
 
 #include <cstdint>
 #include <cstring>
@@ -128,6 +129,58 @@ bool test_vec3_equals(sycl::queue &q) {
   return ok;
 }
 
+// LLVM keeps a copy of vec<int8_t, 16> in one i128 and of marray<bool, 2> in
+// one i16, and reads each element with lshr + trunc. This covers trunc
+// i128 -> i8 and trunc i16 -> i1 on Metal
+template <class T> bool any_negative(T x) {
+  for (size_t i = 0; i < T::size(); ++i) {
+    if (x[i] < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class T> bool any_true(T x) {
+  for (size_t i = 0; i < T::size(); ++i) {
+    if (x[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool test_vec_trunc(sycl::queue &q) {
+  using i8_16 = sycl::vec<int8_t, 16>;
+  using bool_2 = sycl::marray<bool, 2>;
+  i8_16 host_v[2];
+  bool_2 host_b[2] = {bool_2{false, false}, bool_2{false, true}};
+  uint8_t host_r[4] = {};
+  for (int k = 0; k < 16; ++k)
+    host_v[0][k] = host_v[1][k] = k;
+  host_v[1][5] = -1;
+  i8_16 *v = sycl::malloc_device<i8_16>(2, q);
+  bool_2 *b = sycl::malloc_device<bool_2>(2, q);
+  uint8_t *r = sycl::malloc_device<uint8_t>(4, q);
+  q.memcpy(v, host_v, sizeof(host_v));
+  q.memcpy(b, host_b, sizeof(host_b));
+  q.wait();
+
+  q.single_task([=]() {
+    for (int c = 0; c < 2; ++c) {
+      r[c] = any_negative(v[c]);
+      r[2 + c] = any_true(b[c]);
+    }
+  }).wait();
+
+  q.memcpy(host_r, r, sizeof(host_r)).wait();
+  bool ok = host_r[0] == 0 && host_r[1] == 1 && host_r[2] == 0 && host_r[3] == 1;
+  sycl::free(v, q);
+  sycl::free(b, q);
+  sycl::free(r, q);
+  return ok;
+}
+
 int main() {
   sycl::queue q = get_queue();
 
@@ -144,6 +197,9 @@ int main() {
 
   // CHECK: vec3_equals: 1
   std::cout << "vec3_equals: " << test_vec3_equals(q) << std::endl;
+
+  // CHECK: vec_trunc: 1
+  std::cout << "vec_trunc: " << test_vec_trunc(q) << std::endl;
 
   // CHECK: bitwise: 1
   std::cout << "bitwise: " << run_case(q, in, [](const Inputs *in, uint32_t *, uint64_t *o) {
@@ -166,6 +222,8 @@ int main() {
     out.put(x >> 64);
     out.put(n >> 32);
     out.put(n >> 64);
+    out.put(x >> 8);
+    out.put(x >> 72);
   }) << std::endl;
 
   // CHECK: compare: 1

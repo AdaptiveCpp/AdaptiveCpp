@@ -339,7 +339,8 @@ std::unique_ptr<llvm::Module> generateDeviceIR(llvm::Module &M,
   StringAttrsToRemove.push_back("tune-cpu");
   
   // Remove host-specific module flags that should not leak into generic device IR
-  removeModuleFlag(*DeviceModule, "wchar_size");  
+  removeModuleFlag(*DeviceModule, "wchar_size");
+  removeModuleFlag(*DeviceModule, "EnableSplitLTOUnit");
 
 #ifdef _WIN32
   // Remove MSVC host linker directives from generic device IR

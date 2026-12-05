@@ -12,6 +12,7 @@
 #include "hipSYCL/common/debug.hpp"
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/common/hcf_container.hpp"
+#include "hipSYCL/common/detail/native_path.hpp"
 #include "hipSYCL/runtime/kernel_configuration.hpp"
 #include "hipSYCL/runtime/backend.hpp"
 #include <atomic>
@@ -472,7 +473,7 @@ hcf_object_id hcf_cache::register_hcf_object(const common::hcf_container &obj) {
     
     out_filename += "hipsycl_object_"+std::to_string(id)+".hcf";
 
-    std::ofstream out_file(out_filename.c_str(), std::ios::binary);
+    std::ofstream out_file(common::native_path::from_utf8(out_filename).c_str(), std::ios::binary);
     if(!out_file.is_open()) {
       HIPSYCL_DEBUG_ERROR << "Could not open file " << out_filename
                           << " for writing." << std::endl;
@@ -633,7 +634,8 @@ bool kernel_cache::persistent_cache_lookup(code_object_id id_of_binary,
   if(!filename_lookup_succeeded)
     return false;
 
-  std::ifstream file{filename, std::ios::in | std::ios::binary | std::ios::ate};
+  std::ifstream file{common::native_path::from_utf8(filename).c_str(),
+                     std::ios::in | std::ios::binary | std::ios::ate};
   
   if(!file.is_open())
     return false;

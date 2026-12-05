@@ -13,6 +13,7 @@
 
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/common/appdb.hpp"
+#include "hipSYCL/common/detail/native_path.hpp"
 
 
 void usage() {
@@ -45,7 +46,11 @@ int main(int argc, char** argv) {
   std::string appdb_path;
   
   if(is_appdb(path)) {
+#ifdef _WIN32
+    appdb_path = hipsycl::common::native_path::ansi_to_utf8(path);
+#else
     appdb_path = path;
+#endif
   } else {
 #ifndef _WIN32
     appdb_path =

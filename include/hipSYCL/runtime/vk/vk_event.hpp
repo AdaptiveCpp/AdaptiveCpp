@@ -35,7 +35,8 @@ public:
   backend_event_type request_backend_event() override;
   uint64_t get_signal_val() const;
 
-  vk_event_native_handle get_native_event_handle() const override;
+  sycl::ext::acpp::vk_event_native_handle
+  get_native_event_handle() const override;
 
 private:
   vk_queue *_queue;
@@ -50,18 +51,20 @@ class vk_imported_node_event : public inorder_queue_event<vk::Semaphore>,
 public:
   using backend_event_type = vk::Semaphore;
 
-  vk_imported_node_event(vk::Device device, vk_event_native_handle handle);
+  vk_imported_node_event(vk::Device device,
+                         sycl::ext::acpp::vk_event_native_handle handle);
 
   bool is_complete() const override;
   void wait() override;
 
   backend_event_type request_backend_event() override;
 
-  vk_event_native_handle get_native_event_handle() const override;
+  sycl::ext::acpp::vk_event_native_handle
+  get_native_event_handle() const override;
 
 private:
   vk::Device _device;
-  vk_event_native_handle _handle;
+  sycl::ext::acpp::vk_event_native_handle _handle;
 };
 
 } // namespace rt

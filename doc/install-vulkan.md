@@ -205,12 +205,12 @@ interop API is expressed with the Vulkan C API, it does not require Vulkan-HPP.
 | Platform     | `sycl::get_native<sycl::backend::vk>(platform)`                     | `VkInstance`                               |
 | Device       | `sycl::get_native<sycl::backend::vk>(device)`                       | `VkPhysicalDevice`                         |
 | Context      | `sycl::get_native<sycl::backend::vk>(context)`                      | `VkDevice`                                 |
-| Event        | `sycl::get_native<sycl::backend::vk>(event)`                        | `hipsycl::rt::vk_event_native_handle`      |
-| USM pointer  | `sycl::get_native_allocation<sycl::backend::vk>(ptr, context)`      | `hipsycl::rt::vk_allocation_native_handle` |
-| Import event | `sycl::make_event<sycl::backend::vk>(handle, context)`              | `hipsycl::rt::vk_event_native_handle`      |
+| Event        | `sycl::get_native<sycl::backend::vk>(event)`                        | `sycl::ext::acpp::vk_event_native_handle`      |
+| USM pointer  | `sycl::get_native_allocation<sycl::backend::vk>(ptr, context)`      | `sycl::ext::acpp::vk_allocation_native_handle` |
+| Import event | `sycl::make_event<sycl::backend::vk>(handle, context)`              | `sycl::ext::acpp::vk_event_native_handle`      |
 
-* `hipsycl::rt::vk_event_native_handle`: a timeline `VkSemaphore`, its signal value and the `VkDevice` it belongs to.
-* `hipsycl::rt::vk_allocation_native_handle`: the `VkBuffer` backing the allocation, the offset of `ptr` within it,
+* `sycl::ext::acpp::vk_event_native_handle`: a timeline `VkSemaphore`, its signal value and the `VkDevice` it belongs to.
+* `sycl::ext::acpp::vk_allocation_native_handle`: the `VkBuffer` backing the allocation, the offset of `ptr` within it,
    and the number of remaining bytes.
 
 `sycl::device` maps to `VkPhysicalDevice` and `sycl::context` to `VkDevice`,
@@ -218,7 +218,7 @@ because a `VkPhysicalDevice` is an immutable description of the hardware, which
 is the role of `sycl::device`. While the logical device is the object
 that owns allocations and queues, which is the role of a `sycl::context`.
 
-A `hipsycl::rt::vk_allocation_native_handle` object's last member is the number of remaining bytes
+A `sycl::ext::acpp::vk_allocation_native_handle` object's last member is the number of remaining bytes
 rather than size so that the members can be passed directly to
 `VkDescriptorBufferInfo {buffer, offset, range}` without any pointer arithmetic.
 

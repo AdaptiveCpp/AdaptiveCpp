@@ -183,7 +183,7 @@ vk_alloc_info *vk_allocator::find_user_alloc(vk::DeviceAddress ptr) {
 }
 
 bool vk_allocator::get_native_allocation(
-    const void *ptr, vk_allocation_native_handle &out) const {
+    const void *ptr, sycl::ext::acpp::vk_allocation_native_handle &out) const {
   std::lock_guard<std::mutex> lock{_mutex};
 
   const auto dev_ptr = reinterpret_cast<vk::DeviceAddress>(ptr);

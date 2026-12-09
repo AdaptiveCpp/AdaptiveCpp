@@ -47,9 +47,10 @@ namespace vk_interop_detail {
 // Returns the native handles of the single Vulkan device contained in ctx.
 // Interop requires an unambiguous VkDevice, so contexts containing more than
 // one Vulkan device are rejected.
-inline bool get_unique_device_handle(const sycl::context &ctx,
-                                     rt::vk_device_native_handle &out,
-                                     rt::device_id &out_dev) {
+inline bool
+get_unique_device_handle(const sycl::context &ctx,
+                         sycl::ext::acpp::vk_device_native_handle &out,
+                         rt::device_id &out_dev) {
   rt::backend *b =
       ctx.AdaptiveCpp_runtime()->backends().get(rt::backend_id::vk);
   if (!b) {
@@ -83,7 +84,7 @@ inline bool get_unique_device_handle(const sycl::context &ctx,
 }
 
 inline bool get_device_handle(const sycl::device &d,
-                              rt::vk_device_native_handle &out) {
+                              sycl::ext::acpp::vk_device_native_handle &out) {
   rt::device_id dev_id = sycl::detail::extract_rt_device(d);
 
   if (dev_id.get_backend() != rt::backend_id::vk) {
@@ -150,8 +151,8 @@ template <> struct backend_interop<sycl::backend::vk> {
   using native_platform_type = VkInstance;
   using native_device_type = VkPhysicalDevice;
   using native_context_type = VkDevice;
-  using native_event_type = rt::vk_event_native_handle;
-  using native_allocation_type = rt::vk_allocation_native_handle;
+  using native_event_type = sycl::ext::acpp::vk_event_native_handle;
+  using native_allocation_type = sycl::ext::acpp::vk_allocation_native_handle;
 
   template <class Accessor_type>
   static native_mem_type get_native_mem(const Accessor_type &a) {
@@ -179,7 +180,7 @@ template <> struct backend_interop<sycl::backend::vk> {
     }
 
     // All Vulkan devices of the backend originate from the same instance
-    rt::vk_device_native_handle handle;
+    sycl::ext::acpp::vk_device_native_handle handle;
     if (!vk_interop_detail::get_device_handle(devices.front(), handle)) {
       return VK_NULL_HANDLE;
     }
@@ -188,7 +189,7 @@ template <> struct backend_interop<sycl::backend::vk> {
   }
 
   static native_device_type get_native_device(const sycl::device &d) {
-    rt::vk_device_native_handle handle;
+    sycl::ext::acpp::vk_device_native_handle handle;
     if (!vk_interop_detail::get_device_handle(d, handle)) {
       return VK_NULL_HANDLE;
     }
@@ -197,7 +198,7 @@ template <> struct backend_interop<sycl::backend::vk> {
   }
 
   static native_context_type get_native_context(const sycl::context &ctx) {
-    rt::vk_device_native_handle handle;
+    sycl::ext::acpp::vk_device_native_handle handle;
     rt::device_id dev_id;
     if (!vk_interop_detail::get_unique_device_handle(ctx, handle, dev_id)) {
       rt::register_error(

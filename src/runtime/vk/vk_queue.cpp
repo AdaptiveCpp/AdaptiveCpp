@@ -573,7 +573,7 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
 
   std::vector<vk::Semaphore> semaphores{_semaphore};
   std::vector<uint64_t> wait_values{wait_value};
-  for (const vk_event_native_handle &dep : _wait_deps) {
+  for (const sycl::ext::acpp::vk_event_native_handle &dep : _wait_deps) {
     const vk::Semaphore external_semaphore{dep.semaphore};
     semaphores.push_back(external_semaphore);
     wait_values.push_back(dep.value);
@@ -764,7 +764,8 @@ result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
     return submit_external_wait_for(node);
   }
 
-  const vk_event_native_handle handle = vk_evt->get_native_event_handle();
+  const sycl::ext::acpp::vk_event_native_handle handle =
+      vk_evt->get_native_event_handle();
   // A semaphore can only be waited on by queues of the device it belongs to
   if (handle.device != static_cast<VkDevice>(*_dev_ctx->get_device())) {
     return submit_external_wait_for(node);

@@ -85,7 +85,8 @@ public:
   vk_allocator *get_allocator();
   void init();
 
-  vk_device_native_handle get_native_device_handle() const override;
+  sycl::ext::acpp::vk_device_native_handle
+  get_native_device_handle() const override;
 
   const vk::raii::Device &get_device() const { return _device; }
   const vk::raii::PhysicalDevice &get_physical_device() const {

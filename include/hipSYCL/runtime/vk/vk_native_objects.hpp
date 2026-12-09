@@ -25,7 +25,9 @@
 #include <vulkan/vulkan_core.h>
 
 namespace hipsycl {
-namespace rt {
+namespace sycl {
+namespace ext {
+namespace acpp {
 
 // Native objects describing a SYCL device of the Vulkan backend.
 struct vk_device_native_handle {
@@ -63,10 +65,17 @@ struct vk_allocation_native_handle {
   VkDeviceSize size;
 };
 
+} // namespace acpp
+} // namespace ext
+} // namespace sycl
+
+namespace rt {
+
 // Implemented by vk_hardware_context
 class vk_native_device_provider {
 public:
-  virtual vk_device_native_handle get_native_device_handle() const = 0;
+  virtual sycl::ext::acpp::vk_device_native_handle
+  get_native_device_handle() const = 0;
   virtual ~vk_native_device_provider() {}
 };
 
@@ -74,16 +83,17 @@ public:
 class vk_native_allocation_provider {
 public:
   // Returns false if ptr does not belong to an allocation of this allocator.
-  virtual bool
-  get_native_allocation(const void *ptr,
-                        vk_allocation_native_handle &out) const = 0;
+  virtual bool get_native_allocation(
+      const void *ptr,
+      sycl::ext::acpp::vk_allocation_native_handle &out) const = 0;
   virtual ~vk_native_allocation_provider() {}
 };
 
 // Implemented by vk_node_event and vk_imported_node_event
 class vk_native_event_provider {
 public:
-  virtual vk_event_native_handle get_native_event_handle() const = 0;
+  virtual sycl::ext::acpp::vk_event_native_handle
+  get_native_event_handle() const = 0;
   virtual ~vk_native_event_provider() {}
 };
 

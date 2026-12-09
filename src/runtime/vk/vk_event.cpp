@@ -56,14 +56,15 @@ vk_node_event::backend_event_type vk_node_event::request_backend_event() {
 
 uint64_t vk_node_event::get_signal_val() const { return _signal_val; }
 
-vk_event_native_handle vk_node_event::get_native_event_handle() const {
-  return vk_event_native_handle{
+sycl::ext::acpp::vk_event_native_handle
+vk_node_event::get_native_event_handle() const {
+  return sycl::ext::acpp::vk_event_native_handle{
       _queue->get_semaphore(), _signal_val,
       static_cast<VkDevice>(*_queue->get_dev_ctx()->get_device())};
 }
 
-vk_imported_node_event::vk_imported_node_event(vk::Device device,
-                                               vk_event_native_handle handle)
+vk_imported_node_event::vk_imported_node_event(
+    vk::Device device, sycl::ext::acpp::vk_event_native_handle handle)
     : _device{device}, _handle{handle} {}
 
 bool vk_imported_node_event::is_complete() const {
@@ -96,7 +97,8 @@ vk_imported_node_event::request_backend_event() {
   return vk::Semaphore{_handle.semaphore};
 }
 
-vk_event_native_handle vk_imported_node_event::get_native_event_handle() const {
+sycl::ext::acpp::vk_event_native_handle
+vk_imported_node_event::get_native_event_handle() const {
   return _handle;
 }
 

@@ -90,7 +90,8 @@ vk_backend::create_event_from_native_handle(const void *native_handle,
   }
 
   const auto *handle =
-      static_cast<const vk_event_native_handle *>(native_handle);
+      static_cast<const sycl::ext::acpp::vk_event_native_handle *>(
+          native_handle);
   if (handle->semaphore == VK_NULL_HANDLE) {
     return nullptr;
   }
@@ -104,7 +105,7 @@ vk_backend::create_event_from_native_handle(const void *native_handle,
     return nullptr;
   }
 
-  vk_event_native_handle imported = *handle;
+  sycl::ext::acpp::vk_event_native_handle imported = *handle;
   imported.device = static_cast<VkDevice>(device);
   return std::make_shared<vk_imported_node_event>(device, imported);
 }

@@ -94,8 +94,9 @@ public:
 
   vk_alloc_info *find_user_alloc(vk::DeviceAddress ptr);
 
-  bool get_native_allocation(const void *ptr,
-                             vk_allocation_native_handle &out) const override;
+  bool get_native_allocation(
+      const void *ptr,
+      sycl::ext::acpp::vk_allocation_native_handle &out) const override;
 
   vk_alloc_info *staging_allocate(size_t size_bytes);
 

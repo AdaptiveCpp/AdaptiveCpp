@@ -138,7 +138,7 @@ private:
   vk::raii::Semaphore _semaphore;
   // Timeline values of other queues, or of semaphores imported from the
   // application, that the next submission has to wait on
-  std::vector<vk_event_native_handle> _wait_deps;
+  std::vector<sycl::ext::acpp::vk_event_native_handle> _wait_deps;
   worker_thread _host_worker;
   mutable std::mutex _mutex;
 

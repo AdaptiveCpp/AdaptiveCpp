@@ -577,9 +577,10 @@ std::size_t vk_hardware_context::get_platform_index() const { return 0; }
 
 vk_allocator *vk_hardware_context::get_allocator() { return _allocator.get(); }
 
-vk_device_native_handle vk_hardware_context::get_native_device_handle() const {
-  return vk_device_native_handle{_instance, *_physical_device, *_device,
-                                 _queue_index};
+sycl::ext::acpp::vk_device_native_handle
+vk_hardware_context::get_native_device_handle() const {
+  return sycl::ext::acpp::vk_device_native_handle{_instance, *_physical_device,
+                                                  *_device, _queue_index};
 }
 
 static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(

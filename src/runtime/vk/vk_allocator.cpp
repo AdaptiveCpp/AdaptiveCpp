@@ -27,7 +27,7 @@ std::pair<uint32_t, vk::MemoryPropertyFlags>
 vk_allocator::find_memory_type(vk::MemoryPropertyFlags properties,
                                uint32_t type_filter) const {
   for (uint32_t i = 0; i < _mem_properties.memoryTypeCount; i++) {
-    if ((type_filter & (1 << i)) &&
+    if ((type_filter & (uint32_t{1} << i)) &&
         (_mem_properties.memoryTypes[i].propertyFlags & properties) ==
             properties) {
       return std::make_pair(i, _mem_properties.memoryTypes[i].propertyFlags);

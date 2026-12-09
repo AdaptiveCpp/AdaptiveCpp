@@ -102,9 +102,10 @@ BOOST_AUTO_TEST_CASE(no_device_local_type) {
              UINT32_MAX);
 
   auto properties = issue_2347_memory_properties();
-  for (std::uint32_t i = 0; i < properties.memoryTypeCount; ++i)
+  for (std::uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
     properties.memoryTypes[i].propertyFlags &=
         ~vk::MemoryPropertyFlagBits::eDeviceLocal;
+  }
   BOOST_TEST(find_vk_device_memory_type(properties) == UINT32_MAX);
 }
 

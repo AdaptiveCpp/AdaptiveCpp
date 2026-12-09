@@ -94,13 +94,13 @@ private:
   void submit_command_buffer(vk::CommandBuffer &cmd_buf);
 
   vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
-                                           unsigned size);
+                                           std::size_t size);
 
   void profile_if_enabled(operation &op, const dag_node_ptr &node);
 
   vk_staging_allocation setup_staging_buffers(vk_alloc_info *src_alloc_info,
                                               vk_alloc_info *dst_alloc_info,
-                                              unsigned size,
+                                              std::size_t size,
                                               vk::DeviceAddress src_ptr);
 
   void cleanup_staging_buffers(vk_staging_allocation temp_allocs, std::size_t size,

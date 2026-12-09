@@ -103,7 +103,7 @@ std::shared_ptr<dag_node_event> vk_queue::insert_event() {
 }
 
 vk_alloc_info *vk_queue::find_or_create_allocation(vk::DeviceAddress ptr,
-                                                   unsigned size) {
+                                                   std::size_t size) {
   // Check if pointer is from an existing user allocation
   vk_allocator *allocator = _dev_ctx->get_allocator();
   if (vk_alloc_info *alloc_info = allocator->find_user_alloc(ptr)) {
@@ -190,7 +190,7 @@ void vk_queue::profile_if_enabled(operation &op, const dag_node_ptr &node) {
 
 vk_staging_allocation
 vk_queue::setup_staging_buffers(vk_alloc_info *src_alloc_info,
-                                vk_alloc_info *dst_alloc_info, unsigned size,
+                                vk_alloc_info *dst_alloc_info, std::size_t size,
                                 vk::DeviceAddress src_ptr) {
   vk_staging_allocation temp_allocs{nullptr, nullptr};
 
@@ -660,6 +660,7 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
                        << std::endl;
     vk::CommandBuffer cmd_buf = begin_command_buffer();
 
+    // fillBuffer repeats a 32-bit word; replicate the byte into all four bytes.
     const uint32_t fill_pattern = static_cast<uint32_t>(pattern) * 0x01010101u;
     cmd_buf.fillBuffer(ptr_alloc->_buffer, offset, size, fill_pattern);
     end_command_buffer(cmd_buf);

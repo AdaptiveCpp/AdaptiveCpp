@@ -63,6 +63,8 @@ void vk_node_event::flush_node() const { _queue->flush_value(_signal_val); }
 
 sycl::ext::acpp::vk_event_native_handle
 vk_node_event::get_native_event_handle() const {
+  // Flush the command-buffer so the application won't hang when waiting on it
+  flush_node();
   return sycl::ext::acpp::vk_event_native_handle{
       _queue->get_semaphore(), _signal_val,
       static_cast<VkDevice>(*_queue->get_dev_ctx()->get_device())};

@@ -303,11 +303,16 @@ VkDescriptorBufferInfo buffer_info{allocation.buffer, allocation.offset,
                                    allocation.size};
 ```
 
-Two caveats apply when such a buffer is used by code outside of AdaptiveCpp:
+Caveats apply when such a buffer is used by code outside of AdaptiveCpp:
 
 * The buffers are created with `VK_SHARING_MODE_EXCLUSIVE`. If the application
   submits to a different queue family than the one AdaptiveCpp uses, it has to
   perform queue family ownership transfers.
+* The native buffer does not synchronize anything on its own. With
+  [command-buffer batching](#command-buffer-batching) enabled, work writing to
+  it may not have been submitted yet. Wait for the `sycl::event` (or use its
+  native handle as described in the next section) or call `queue::wait()`
+  before accessing the buffer from outside of AdaptiveCpp.
 * AdaptiveCpp only makes its writes available up to its own barriers. The
   application needs to insert a buffer memory barrier with the appropriate
   stage and access masks after waiting for AdaptiveCpp's work, and before
@@ -318,7 +323,10 @@ Two caveats apply when such a buffer is used by code outside of AdaptiveCpp:
 Events of the Vulkan backend are backed by timeline semaphores of the
 `VkDevice` that AdaptiveCpp has created for the device. AdaptiveCpp submits the
 operation before returning the handle, and the application can wait for it on
-the host:
+the host. This also holds when [command-buffer batching](#command-buffer-batching)
+is enabled: obtaining the native handle of an event flushes any open batch that
+the event is part of, so waiting for the handle never blocks on work that has
+not been submitted yet:
 
 ```c++
 sycl::event e = q.parallel_for(sycl::range<1>{1024},

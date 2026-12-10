@@ -9,6 +9,7 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include <algorithm>
 #include <exception>
 #include <vector>
 
@@ -556,21 +557,70 @@ BOOST_AUTO_TEST_CASE(memset_device_byte_ranges) {
                     {4, 0, 0xa5},
                     {3, 0, 0x5a}};
 
-  for (const auto &test : test_cases) {
-    BOOST_TEST_CONTEXT("offset=" << test.offset << ", size=" << test.num_bytes
-                                 << ", value=" << test.value) {
+  auto check_range = [&](std::size_t offset, std::size_t num_bytes, int value) {
+    BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                 << ", value=" << value) {
       q.memcpy(mem, initial_data.data(), test_size);
-      q.memset(mem + test.offset, test.value, test.num_bytes);
+      q.memset(mem + offset, value, num_bytes);
       q.memcpy(host_mem.data(), mem, test_size);
       q.wait_and_throw();
 
       for (std::size_t i = 0; i < test_size; ++i) {
         const unsigned char expected =
-            i >= test.offset && i < test.offset + test.num_bytes
-                ? static_cast<unsigned char>(test.value)
+            i >= offset && i < offset + num_bytes
+                ? static_cast<unsigned char>(value)
                 : initial_data[i];
         BOOST_TEST_CONTEXT("byte=" << i) {
           BOOST_TEST(host_mem[i] == expected);
+        }
+      }
+    }
+  };
+
+  for (const auto &test : test_cases)
+    check_range(test.offset, test.num_bytes, test.value);
+
+  // Include zero length, ranges shorter than the alignment prefix, and ranges
+  // crossing a word boundary without containing an aligned word.
+  for (std::size_t offset = 4; offset < 8; ++offset)
+    for (std::size_t num_bytes = 0; num_bytes <= 8; ++num_bytes)
+      check_range(offset, num_bytes, 0x5a);
+
+  sycl::free(mem, q);
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_large_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+
+  for (std::size_t offset = 4; offset < 8; ++offset) {
+    for (std::size_t remainder = 0; remainder < 4; ++remainder) {
+      const std::size_t num_bytes = large_size + remainder;
+      for (int value : {0x5a, 0x12a5, -2}) {
+        BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                     << ", value=" << value) {
+          expected = initial_data;
+          std::fill_n(expected.begin() + offset, num_bytes,
+                      static_cast<unsigned char>(value));
+
+          q.memcpy(mem, initial_data.data(), test_size);
+          q.memset(mem + offset, value, num_bytes);
+          q.memcpy(host_mem.data(), mem, test_size);
+          q.wait_and_throw();
+
+          BOOST_TEST(
+              std::equal(host_mem.begin(), host_mem.end(), expected.begin()));
         }
       }
     }
@@ -584,7 +634,8 @@ BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
   if (!q.get_device().has(sycl::aspect::usm_device_allocations))
     return;
 
-  constexpr std::size_t test_size = 64;
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
   unsigned char *mem =
       sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
   BOOST_REQUIRE(mem != nullptr);
@@ -598,22 +649,24 @@ BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
     std::size_t offset;
     std::size_t num_bytes;
     int value;
-  } operations[] = {
-      {4, 24, 0x12a5}, {5, 11, 0x3c}, {7, 8, -2}, {12, 7, 0x6b}};
+  } operations[] = {{4, 24, 0x12a5},
+                    {5, 11, 0x3c},
+                    {7, 8, -2},
+                    {12, 7, 0x6b},
+                    {33, large_size + 2, 0x12a5},
+                    {34, large_size - 4, -2},
+                    {35, large_size - 10, 0x6b}};
 
   // Overlap fills without host waits; every pattern survives in the final data.
+  // The large ranges retain bytes from each operation's prefix, middle and suffix.
   for (const auto &op : operations) {
     dependency = q.memset(mem + op.offset, op.value, op.num_bytes, dependency);
-    for (std::size_t i = op.offset; i < op.offset + op.num_bytes; ++i)
-      expected[i] = static_cast<unsigned char>(op.value);
+    std::fill_n(expected.begin() + op.offset, op.num_bytes,
+                static_cast<unsigned char>(op.value));
   }
   q.memcpy(host_mem.data(), mem, test_size, dependency).wait_and_throw();
 
-  for (std::size_t i = 0; i < test_size; ++i) {
-    BOOST_TEST_CONTEXT("byte=" << i) {
-      BOOST_TEST(host_mem[i] == expected[i]);
-    }
-  }
+  BOOST_TEST(std::equal(host_mem.begin(), host_mem.end(), expected.begin()));
 
   sycl::free(mem, q);
 }

@@ -21,6 +21,33 @@ namespace rt {
 
 class vk_hardware_context;
 
+namespace detail {
+
+inline uint32_t find_vk_device_memory_type(
+    const vk::PhysicalDeviceMemoryProperties &mem_properties,
+    uint32_t type_filter = UINT32_MAX) {
+  uint32_t type_index = UINT32_MAX;
+  vk::DeviceSize largest_heap_size = 0;
+  for (uint32_t i = 0; i < mem_properties.memoryTypeCount; ++i) {
+    const auto &type = mem_properties.memoryTypes[i];
+    if (!(type_filter & (uint32_t{1} << i)) ||
+        !(type.propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+      continue;
+    }
+
+    const auto heap_size = mem_properties.memoryHeaps[type.heapIndex].size;
+    // Host-visible device-local memory can be a small aperture into VRAM.
+    // Prefer capacity, retaining the driver's type order for equally sized heaps.
+    if (type_index == UINT32_MAX || heap_size > largest_heap_size) {
+      type_index = i;
+      largest_heap_size = heap_size;
+    }
+  }
+  return type_index;
+}
+
+} // namespace detail
+
 enum class vk_alloc_type {
   USER = 0,    // User application allocated memory
   STAGING = 1, // Staging buffer to use for memcpy to/from host pointer

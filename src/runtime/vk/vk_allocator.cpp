@@ -27,7 +27,7 @@ std::pair<uint32_t, vk::MemoryPropertyFlags>
 vk_allocator::find_memory_type(vk::MemoryPropertyFlags properties,
                                uint32_t type_filter) const {
   for (uint32_t i = 0; i < _mem_properties.memoryTypeCount; i++) {
-    if ((type_filter & (1 << i)) &&
+    if ((type_filter & (uint32_t{1} << i)) &&
         (_mem_properties.memoryTypes[i].propertyFlags & properties) ==
             properties) {
       return std::make_pair(i, _mem_properties.memoryTypes[i].propertyFlags);
@@ -38,22 +38,13 @@ vk_allocator::find_memory_type(vk::MemoryPropertyFlags properties,
 }
 
 std::size_t vk_allocator::get_global_mem_size() const {
-  // Return the size of the heap device USM pointers will be allocated from
-  constexpr vk::MemoryPropertyFlags preferred_mem_prop_flags =
-      vk::MemoryPropertyFlagBits::eHostVisible |
-      vk::MemoryPropertyFlagBits::eHostCoherent |
-      vk::MemoryPropertyFlagBits::eDeviceLocal;
-
-  auto [type_index, _] = find_memory_type(preferred_mem_prop_flags);
-  if (type_index != UINT32_MAX) {
-    uint32_t heap_index = _mem_properties.memoryTypes[type_index].heapIndex;
-    return _mem_properties.memoryHeaps[heap_index].size;
+  // Use the same heap selection policy as device USM allocations.
+  const uint32_t type_index =
+      detail::find_vk_device_memory_type(_mem_properties);
+  if (type_index == UINT32_MAX) {
+    return 0;
   }
-
-  constexpr vk::MemoryPropertyFlags required_mem_prop_flags =
-      vk::MemoryPropertyFlagBits::eDeviceLocal;
-  std::tie(type_index, std::ignore) = find_memory_type(required_mem_prop_flags);
-  uint32_t heap_index = _mem_properties.memoryTypes[type_index].heapIndex;
+  const uint32_t heap_index = _mem_properties.memoryTypes[type_index].heapIndex;
   return _mem_properties.memoryHeaps[heap_index].size;
 }
 
@@ -136,36 +127,22 @@ vk_allocator::create_device_address_buffer(vk::DeviceSize size) {
       vk::BufferUsageFlagBits::eTransferDst |
       vk::BufferUsageFlagBits::eShaderDeviceAddress;
 
-  // This function allocates a device USM pointer, so make an effort to
-  // use a device pointer. Ideally this will also be from host visible and
-  // coherent memory so we can map it.
-  constexpr vk::MemoryPropertyFlags required_mem_prop_flags =
-      vk::MemoryPropertyFlagBits::eDeviceLocal;
-
-  constexpr vk::MemoryPropertyFlags preferred_mem_prop_flags =
-      vk::MemoryPropertyFlagBits::eHostVisible |
-      vk::MemoryPropertyFlagBits::eHostCoherent |
-      vk::MemoryPropertyFlagBits::eDeviceLocal;
-
   vk::BufferCreateInfo buffer_info{
       {}, size, usage_flags, vk::SharingMode::eExclusive};
   const auto &device = _hw_ctx->get_device();
   vk::raii::Buffer buffer(device, buffer_info);
 
-  // Try use preferred memory properties, and if not available fall back to
-  // required memory properties.
+  // Device USM should use the largest compatible device-local heap, rather
+  // than being limited to a potentially much smaller host-visible heap.
   vk::MemoryRequirements mem_reqs = buffer.getMemoryRequirements();
-  auto [mem_type_index, mem_flags] =
-      find_memory_type(preferred_mem_prop_flags, mem_reqs.memoryTypeBits);
+  const uint32_t mem_type_index = detail::find_vk_device_memory_type(
+      _mem_properties, mem_reqs.memoryTypeBits);
   if (mem_type_index == UINT32_MAX) {
-    std::tie(mem_type_index, mem_flags) =
-        find_memory_type(required_mem_prop_flags, mem_reqs.memoryTypeBits);
-    if (mem_type_index == UINT32_MAX) {
-      throw sycl::exception{
-          sycl::make_error_code(sycl::errc::memory_allocation),
-          "Could not allocate memory"};
-    }
+    throw sycl::exception{
+        sycl::make_error_code(sycl::errc::memory_allocation),
+        "Could not allocate device-local memory"};
   }
+  const auto mem_flags = _mem_properties.memoryTypes[mem_type_index].propertyFlags;
 
   vk::MemoryAllocateInfo alloc_info{mem_reqs.size, mem_type_index};
 

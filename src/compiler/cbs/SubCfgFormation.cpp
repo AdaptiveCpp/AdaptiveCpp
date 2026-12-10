@@ -424,6 +424,9 @@ class SubCFG {
   llvm::BasicBlock *LoadBB_;
   llvm::BasicBlock *PreHeader_;
   size_t Dim;
+  // contiguous values this subcfg also defines (a loop leads back to their block): this subcfg's
+  // copy -> the value recomputed in LoadBB_, used where the copy doesn't dominate a use
+  llvm::DenseMap<llvm::Instruction *, llvm::Instruction *> ContEntryValues_;
 
   llvm::BasicBlock *
   createExitWithID(llvm::detail::DenseMapPair<llvm::BasicBlock *, size_t> BarrierPair,
@@ -894,6 +897,8 @@ void SubCFG::loadUniformAndRecalcContValues(
     UniVMap[I] = IClone;
     if (VMap.count(I) == 0)
       VMap[I] = IClone;
+    else if (auto *Replica = llvm::dyn_cast<llvm::Instruction>(VMap.lookup(I)))
+      ContEntryValues_[Replica] = IClone; // the subcfg defines I too: IClone is I on entry
     HIPSYCL_DEBUG_INFO << "[SubCFG] Clone cont instruction: " << *IClone << "\n";
   }
 
@@ -1042,19 +1047,27 @@ void SubCFG::fixValueByDominanceFrontierPHIs(
   for (auto *Seed : SeedDefs)
     BBToInst.insert({Seed->getParent(), Seed});
 
+  // create all PHIs before wiring any: an incoming value can be one of them, e.g. on a loop's
+  // backedge the PHI in the loop header itself
+  llvm::SmallVector<llvm::PHINode *, 8> NewPhis;
   for (auto *DFB : NewPhisToInsert) {
     assert(std::find(NewBlocks_.begin(), NewBlocks_.end(), DFB) != NewBlocks_.end() &&
            "Should be in the subcfg");
     HIPSYCL_DEBUG_INFO << "[SubCFG] Need PHI in block " << DFB->getName() << " for value " << *OPI
                        << " used in " << I << "\n";
     Builder.SetInsertPoint(DFB, DFB->getFirstInsertionPt());
-    auto *NewPhi =
-        Builder.CreatePHI(OPI->getType(), llvm::pred_size(DFB), OPI->getName() + ".fixdom.phi");
+    NewPhis.push_back(
+        Builder.CreatePHI(OPI->getType(), llvm::pred_size(DFB), OPI->getName() + ".fixdom.phi"));
+    InstLoadMap[OPI].push_back(NewPhis.back());
+    BBToInst.insert({DFB, NewPhis.back()});
+  }
 
-    llvm::SmallVector<llvm::Instruction *, 4> LoadsOrPhis;
-    llvm::transform(BBToInst, std::back_inserter(LoadsOrPhis),
-                    [](auto &Pair) { return Pair.second; });
+  llvm::SmallVector<llvm::Instruction *, 4> LoadsOrPhis;
+  llvm::transform(BBToInst, std::back_inserter(LoadsOrPhis),
+                  [](auto &Pair) { return Pair.second; });
 
+  for (auto *NewPhi : NewPhis) {
+    auto *DFB = NewPhi->getParent();
     for (auto *Pred : llvm::predecessors(DFB)) {
       HIPSYCL_DEBUG_INFO << "  Pred: " << Pred->getName() << "\n";
       if (BBToInst.find(Pred) != BBToInst.end()) {
@@ -1070,9 +1083,6 @@ void SubCFG::fixValueByDominanceFrontierPHIs(
         assert(false && "Should have found a dominating value");
       }
     }
-
-    InstLoadMap[OPI].push_back(NewPhi);
-    BBToInst.insert({DFB, NewPhi});
   }
   if (auto ReplaceWith = findLeastDominatingLoad(I, OPI, InstLoadMap[OPI], PreHeader_, DT)) {
     HIPSYCL_DEBUG_INFO << "   Using " << *ReplaceWith << " for use in " << I << "\n";
@@ -1130,41 +1140,45 @@ void SubCFG::fixSingleSubCfgValues(
               continue;
             }
 
-          llvm::AllocaInst *Alloca = nullptr;
-          if (auto *RemAlloca = RemappedInstAllocaMap.lookup(OPI)) {
-            Alloca = RemAlloca;
-          } else if (auto *LInst = llvm::dyn_cast<llvm::LoadInst>(OPI)) {
-            Alloca = utils::getLoopStateAllocaForLoad(*LInst);
-          }
-          if (!Alloca) {
-            HIPSYCL_DEBUG_INFO << "[SubCFG] No alloca, yet for " << *OPI << "\n";
-            Alloca = utils::arrayifyInstruction(
-                AllocaIP, OPI, ContIdx_,
-                VecInfo.getVectorShape(I).isUniform() ? nullptr : ReqdArrayElements);
-            VecInfo.setVectorShape(*Alloca, VecInfo.getVectorShape(I));
-          }
-
-          auto Idx = ContIdx_;
-#ifdef HIPSYCL_NO_PHIS_IN_SPLIT
-          // in split loop, OPI might be used multiple times, get the user, dominating this user
-          // and insert load there
-          llvm::Instruction *NewIP = &I;
-          for (auto *U : OPI->users()) {
-            if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U); UI && DT.dominates(UI, NewIP)) {
-              NewIP = UI;
+          // a contiguous value is recomputed on entry, others are loaded from their alloca
+          llvm::Instruction *Load = ContEntryValues_.lookup(OPI);
+          if (!Load) {
+            llvm::AllocaInst *Alloca = nullptr;
+            if (auto *RemAlloca = RemappedInstAllocaMap.lookup(OPI)) {
+              Alloca = RemAlloca;
+            } else if (auto *LInst = llvm::dyn_cast<llvm::LoadInst>(OPI)) {
+              Alloca = utils::getLoopStateAllocaForLoad(*LInst);
             }
-          }
+            if (!Alloca) {
+              HIPSYCL_DEBUG_INFO << "[SubCFG] No alloca, yet for " << *OPI << "\n";
+              Alloca = utils::arrayifyInstruction(
+                  AllocaIP, OPI, ContIdx_,
+                  VecInfo.getVectorShape(I).isUniform() ? nullptr : ReqdArrayElements);
+              VecInfo.setVectorShape(*Alloca, VecInfo.getVectorShape(I));
+            }
+
+            auto Idx = ContIdx_;
+#ifdef HIPSYCL_NO_PHIS_IN_SPLIT
+            // in split loop, OPI might be used multiple times, get the user, dominating this user
+            // and insert load there
+            llvm::Instruction *NewIP = &I;
+            for (auto *U : OPI->users()) {
+              if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U); UI && DT.dominates(UI, NewIP)) {
+                NewIP = UI;
+              }
+            }
 #else
-          // doesn't happen if we keep the PHIs
-          auto *NewIP = LoadIP;
-          if (!Alloca->isArrayAllocation()) {
-            NewIP = UniLoadIP;
-            Idx = llvm::ConstantInt::get(ContIdx_->getType(), 0);
-          }
+            // doesn't happen if we keep the PHIs
+            auto *NewIP = LoadIP;
+            if (!Alloca->isArrayAllocation()) {
+              NewIP = UniLoadIP;
+              Idx = llvm::ConstantInt::get(ContIdx_->getType(), 0);
+            }
 #endif
 
-          llvm::Instruction *Load = utils::loadFromAlloca(Alloca, Idx, NewIP, OPI->getName());
-          utils::copyDgbValues(OPI, Load, NewIP);
+            Load = utils::loadFromAlloca(Alloca, Idx, NewIP, OPI->getName());
+            utils::copyDgbValues(OPI, Load, NewIP);
+          }
 
 #ifdef HIPSYCL_NO_PHIS_IN_SPLIT
           I.replaceUsesOfWith(OPI, Load);

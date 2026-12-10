@@ -2,7 +2,10 @@ name: Benchmark on self-hosted runners
 
 on:
   pull_request_target:
-    types: [opened,edited,synchronize,labeled]
+    # Hardening: drop `edited`. Any contributor can edit a PR title/body, which
+    # would otherwise spin up a privileged self-hosted GPU job. The label gate
+    # below still limits execution to maintainer-labeled PRs.
+    types: [opened, synchronize, labeled]
 
 env:
   SYCL_BENCH_BENCHMARKS: scalar_prod 2DConvolution
@@ -11,13 +14,23 @@ jobs:
   run-benchmark:
     if: contains(github.event.pull_request.labels.*.name, 'benchmark')
     runs-on: [self-hosted, gpu-nvidia]
-    permissions: write-all
+    # Hardening: least privilege instead of write-all on a self-hosted runner.
+    # GITHUB_TOKEN is only used by github-action-benchmark to comment on the PR,
+    # so repository contents stay read-only.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     strategy:
       matrix:
         clang_version: ['15']
         cuda: ['11.0']
     steps:
     - uses: actions/checkout@v7
+      with:
+        # SECURITY: pull_request_target runs with secrets on a self-hosted
+        # runner. Never check out the PR head here; base-branch code only.
+        persist-credentials: false
     - name: Build AdaptiveCpp
       run: |
         mkdir build && cd build

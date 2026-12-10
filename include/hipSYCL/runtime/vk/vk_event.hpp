@@ -38,6 +38,14 @@ public:
   sycl::ext::acpp::vk_event_native_handle
   get_native_event_handle() const override;
 
+  // Submits any open command-buffer batch for the command.
+  // Must be called before anything waits on the semaphore
+  // reaching get_signal_val(), otherwise that wait could block forever if the
+  // command-buffer batch remains open and unsubmitted.
+  void flush_node() const;
+
+  vk_queue *get_queue() const { return _queue; }
+
 private:
   vk_queue *_queue;
   uint64_t _signal_val; // Timeline value of semaphore when submission complete

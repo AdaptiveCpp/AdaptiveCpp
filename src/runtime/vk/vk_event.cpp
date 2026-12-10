@@ -19,11 +19,14 @@ vk_node_event::vk_node_event(vk_queue *queue, uint64_t val)
     : _queue{queue}, _signal_val(val) {}
 
 bool vk_node_event::is_complete() const {
+  _queue->flush();
   const uint64_t counter = _queue->get_semaphore_counter_value();
   return counter >= _signal_val;
 }
 
 void vk_node_event::wait() {
+  _queue->flush();
+
   vk::Semaphore semaphore = _queue->get_semaphore();
 
   HIPSYCL_DEBUG_INFO << "vk_event: semaphore " << semaphore << " wait on "
@@ -56,8 +59,12 @@ vk_node_event::backend_event_type vk_node_event::request_backend_event() {
 
 uint64_t vk_node_event::get_signal_val() const { return _signal_val; }
 
+void vk_node_event::flush_node() const { _queue->flush_value(_signal_val); }
+
 sycl::ext::acpp::vk_event_native_handle
 vk_node_event::get_native_event_handle() const {
+  // Flush the command-buffer so the application won't hang when waiting on it
+  flush_node();
   return sycl::ext::acpp::vk_event_native_handle{
       _queue->get_semaphore(), _signal_val,
       static_cast<VkDevice>(*_queue->get_dev_ctx()->get_device())};

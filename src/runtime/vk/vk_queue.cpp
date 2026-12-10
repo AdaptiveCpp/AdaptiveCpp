@@ -9,8 +9,10 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 #include "hipSYCL/runtime/vk/vk_queue.hpp"
+#include "hipSYCL/runtime/application.hpp"
 #include "hipSYCL/runtime/device_id.hpp"
 #include "hipSYCL/runtime/queue_completion_event.hpp"
+#include "hipSYCL/runtime/settings.hpp"
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_event.hpp"
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
@@ -82,11 +84,16 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
       semaphore_info({}, {vk::SemaphoreType::eTimeline, _timeline_value});
   _semaphore =
       device.createSemaphore(semaphore_info.get<vk::SemaphoreCreateInfo>());
+
+  _cmd_batch_size_limit =
+      application::get_settings().get<setting::vk_cmd_batch_size>();
 }
 
 vk_queue::~vk_queue() {
   // Command-buffers and the query pools they reference must not be
-  // destroyed while still executing
+  // destroyed while still executing. wait() flushes any batched-but-
+  // unsubmitted command buffer first, so this also makes sure trailing
+  // batched work is not silently dropped.
   wait();
   _executing_cmd_bufs.clear();
 }
@@ -97,6 +104,7 @@ std::shared_ptr<dag_node_event> vk_queue::create_queue_completion_event() {
 }
 
 std::shared_ptr<dag_node_event> vk_queue::insert_event() {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
   // Create event representing when the last command submitted to the queue has
   // completed
   return std::make_shared<vk_node_event>(this, _timeline_value);
@@ -195,6 +203,10 @@ vk_queue::setup_staging_buffers(vk_alloc_info *src_alloc_info,
   vk_staging_allocation temp_allocs{nullptr, nullptr};
 
   if (src_alloc_info->_type == vk_alloc_type::STAGING) {
+    // Ensure host thread won't hang waiting on a batch that hasn't been
+    // submitted
+    flush();
+
     // We need to async copy host data into the new src buffer.
     const uint64_t wait_value = _timeline_value;
     const uint64_t signal_value = ++_timeline_value;
@@ -266,6 +278,11 @@ void vk_queue::cleanup_staging_buffers(vk_staging_allocation temp_allocs,
   // do the memcopy. It is required to free the allocations and copy back
   // the data in a temporary destination buffer to user pointer.
   if (temp_allocs.src || temp_allocs.dst) {
+    // Guarantee the wait_value used in the host-thread is already submitted.
+    // In practice the preceding copy was begun isolated and is already
+    // submitted, so this is a conservative no-op.
+    flush();
+
     const uint64_t wait_value = _timeline_value;
     const uint64_t signal_value = ++_timeline_value;
 
@@ -326,6 +343,7 @@ void vk_queue::cleanup_staging_buffers(vk_staging_allocation temp_allocs,
 }
 
 result vk_queue::submit_memcpy(memcpy_operation &op, const dag_node_ptr &node) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
   id<3> src_offset = op.source().get_access_offset();
   id<3> dest_offset = op.dest().get_access_offset();
   const range<3> transfer_range = op.get_num_transferred_elements();
@@ -362,8 +380,17 @@ result vk_queue::submit_memcpy(memcpy_operation &op, const dag_node_ptr &node) {
   auto temp_allocs =
       setup_staging_buffers(src_alloc_info, dst_alloc_info, size, src_ptr);
 
+  // Copies that go through a host-visible staging buffer are
+  // synchronised via a host thread waiting on a specific, already
+  // submitted timeline value. So this operation's command buffer must not
+  // be shared with a batch of other operations.
+  // Profiled operations are isolated too, so that the one-query-pool
+  // per-submission semantics for timestamps are unaffected by batching.
+  const bool needs_isolation =
+      temp_allocs.src || temp_allocs.dst || _profiling.has_value();
+
   // Append a copy-buffer command for every strided copy.
-  vk::CommandBuffer cmd_buf = begin_command_buffer();
+  vk::CommandBuffer cmd_buf = begin_command(needs_isolation);
   std::vector<vk::BufferCopy> copy_regions;
   if (dimension == 1) {
     size_t x_src_offset = src_offset[0];
@@ -421,43 +448,73 @@ result vk_queue::submit_memcpy(memcpy_operation &op, const dag_node_ptr &node) {
 
   cmd_buf.copyBuffer(src_alloc_info->_buffer, dst_alloc_info->_buffer,
                      copy_regions);
-  end_command_buffer(cmd_buf);
-  submit_command_buffer(cmd_buf);
+  end_command();
 
   cleanup_staging_buffers(temp_allocs, size, dst_ptr);
 
   return make_success();
 }
 
-vk::CommandBuffer vk_queue::begin_command_buffer() {
-  auto cmd_buf = get_command_buffer();
-  cmd_buf.begin(vk::CommandBufferBeginInfo(
-      vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-
-  if (_profiling && _profiling->start_time) {
-    // When profiling, start the command buffer with commands to reset and
-    // write a query pool timestamp. This gives the device side timestamp
-    // for when the command begins execution.
-    auto query_pool = _profiling->start_time->get_query_pool();
-
-    cmd_buf.resetQueryPool(query_pool, 0, 1);
-    cmd_buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader,
-                           query_pool, 0);
+vk::CommandBuffer vk_queue::begin_command(bool isolated) {
+  if (isolated && _batch.is_open()) {
+    flush();
   }
-  return cmd_buf;
+
+  if (_batch.is_open()) {
+    // Insert a conservative barrier so that operations before and after it in
+    // the command buffer observe each other's memory effects.
+    vk::MemoryBarrier barrier(
+        vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+        vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
+    _batch.cmd_buf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlags{}, barrier, {}, {});
+  } else {
+    _batch.cmd_buf = get_command_buffer();
+    _batch.cmd_buf.begin(vk::CommandBufferBeginInfo(
+        vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+    _batch.wait_value = _timeline_value;
+    _batch.op_count = 0;
+
+    if (_profiling && _profiling->start_time) {
+      // When profiling, start the command buffer with commands to reset and
+      // write a query pool timestamp. This gives the device side timestamp
+      // for when the command begins execution.
+      auto query_pool = _profiling->start_time->get_query_pool();
+
+      _batch.cmd_buf.resetQueryPool(query_pool, 0, 1);
+      _batch.cmd_buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader,
+                                    query_pool, 0);
+    }
+  }
+  _batch.isolated = isolated;
+
+  // Every operation gets its own, strictly increasing timeline value,
+  // whether or not its command buffer has actually been submitted yet.
+  // Timeline semaphores support waiting for the counter to reach or pass
+  // a value, so this is still correct once the surrounding batch flushes
+  // and signals the final value in one go.
+  ++_timeline_value;
+  ++_batch.op_count;
+  return _batch.cmd_buf;
 }
 
-void vk_queue::end_command_buffer(vk::CommandBuffer &cmd_buf) {
+void vk_queue::end_command() {
+  assert(_batch.is_open());
+
   if (_profiling && _profiling->finish_time) {
     // When profiling, end the command buffer with commands to reset and
     // write a query pool timestamp. This gives the device side timestamp
     // for when the command finishes execution.
     auto query_pool = _profiling->finish_time->get_query_pool();
-    cmd_buf.resetQueryPool(query_pool, 0, 1);
-    cmd_buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader,
-                           query_pool, 0);
+    _batch.cmd_buf.resetQueryPool(query_pool, 0, 1);
+    _batch.cmd_buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader,
+                                  query_pool, 0);
   }
-  cmd_buf.end();
+
+  if (_batch.isolated || _batch.is_full(_cmd_batch_size_limit)) {
+    flush();
+  }
 }
 
 vk::CommandBuffer vk_queue::get_command_buffer() {
@@ -538,8 +595,6 @@ vk::CommandBuffer vk_queue::get_command_buffer() {
 }
 
 void vk_queue::retire_finished_cmd_bufs() {
-  // Cleanups objects for commands which have already completed.
-  //
   // Ordered map, so all finished command-buffers are at the front. Erasing
   // an entry also releases the profiling query pools it kept alive.
   const uint64_t counter = _semaphore.getCounterValue();
@@ -551,10 +606,22 @@ void vk_queue::retire_finished_cmd_bufs() {
   }
 }
 
-void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
-  // Set new timeline semaphore values
-  const uint64_t wait_value = _timeline_value;
-  const uint64_t signal_value = ++_timeline_value;
+void vk_queue::flush() {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  if (!_batch.is_open()) {
+    return; // Nothing recorded since the last flush.
+  }
+
+  // Snapshot the batch and mark it closed before doing anything else,
+  // otherwise problems can occur from cyclic cross queue dependency checking.
+  const uint64_t wait_value = _batch.wait_value;
+  const uint64_t signal_value = _timeline_value;
+  const std::size_t batch_op_count = _batch.op_count;
+  std::vector<sycl::ext::acpp::vk_event_native_handle> wait_deps;
+  wait_deps.swap(_wait_deps);
+  vk::CommandBuffer cmd_buf = _batch.close();
+
+  cmd_buf.end();
 
   if (_profiling) {
     // Only let a user read the timestamps after the signal semaphore has fired
@@ -567,13 +634,14 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   }
 
   HIPSYCL_DEBUG_INFO << "vk_queue: submit command-buffer with "
+                     << batch_op_count << " batched operation(s), "
                      << "semaphore " << *_semaphore << " wait value "
                      << wait_value << " & signal value " << signal_value
                      << std::endl;
 
   std::vector<vk::Semaphore> semaphores{_semaphore};
   std::vector<uint64_t> wait_values{wait_value};
-  for (const sycl::ext::acpp::vk_event_native_handle &dep : _wait_deps) {
+  for (const sycl::ext::acpp::vk_event_native_handle &dep : wait_deps) {
     const vk::Semaphore external_semaphore{dep.semaphore};
     semaphores.push_back(external_semaphore);
     wait_values.push_back(dep.value);
@@ -601,9 +669,13 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   _executing_cmd_bufs.insert(
       {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
   retire_finished_cmd_bufs();
+}
 
-  // Wipe event deps from other queues as we have now respected these
-  _wait_deps.clear();
+void vk_queue::flush_value(uint64_t signal_val) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  if (_batch.may_contain(signal_val)) {
+    flush();
+  }
 }
 
 result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
@@ -615,17 +687,18 @@ result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
 
 result vk_queue::submit_prefetch(prefetch_operation &op,
                                  const dag_node_ptr &node) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
   profile_if_enabled(op, node);
-  vk::CommandBuffer cmd_buf = begin_command_buffer();
-  // Empty command buffer, ignore perf hint as no-op
-  end_command_buffer(cmd_buf);
-
-  submit_command_buffer(cmd_buf);
+  const bool needs_isolation = _profiling.has_value();
+  begin_command(needs_isolation);
+  // Empty command, ignore perf hint as no-op
+  end_command();
 
   return make_success();
 }
 
 result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
   const unsigned char pattern = op.get_pattern();
   const size_t size = op.get_num_bytes();
   const auto ptr = reinterpret_cast<vk::DeviceAddress>(op.get_pointer());
@@ -634,9 +707,9 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
 
   if (size == 0) {
     // Preserve dependencies without issuing a zero-sized Vulkan fill or copy.
-    vk::CommandBuffer cmd_buf = begin_command_buffer();
-    end_command_buffer(cmd_buf);
-    submit_command_buffer(cmd_buf);
+    const bool needs_isolation = _profiling.has_value();
+    begin_command(needs_isolation);
+    end_command();
     return make_success();
   }
 
@@ -655,13 +728,13 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
   if (size % 4 == 0 && offset % 4 == 0) {
     HIPSYCL_DEBUG_INFO << "vk_queue: Attempting to submit fill command"
                        << std::endl;
-    vk::CommandBuffer cmd_buf = begin_command_buffer();
+    const bool needs_isolation = _profiling.has_value();
+    vk::CommandBuffer cmd_buf = begin_command(needs_isolation);
 
     // fillBuffer repeats a 32-bit word; replicate the byte into all four bytes.
     const uint32_t fill_pattern = static_cast<uint32_t>(pattern) * 0x01010101u;
     cmd_buf.fillBuffer(ptr_alloc->_buffer, offset, size, fill_pattern);
-    end_command_buffer(cmd_buf);
-    submit_command_buffer(cmd_buf);
+    end_command();
     return make_success();
   }
 
@@ -678,6 +751,10 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
                        e.what(),
                    error_type::memory_allocation_error});
   }
+
+  // This memset is done on the host, make sure the timeline semaphore value
+  // it waits on has been submitted.
+  flush();
 
   // Need to snapshot these values now, as _timeline_value may change
   // by the time the async function is invoked.
@@ -719,20 +796,24 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
                        << signal_value << std::endl;
   });
 
-  vk::CommandBuffer cmd_buf = begin_command_buffer();
+  // The copy waits on a value signalled by the host thread above, so it must
+  // not share a command buffer with other operations.
+  vk::CommandBuffer cmd_buf = begin_command(/*isolated=*/true);
   cmd_buf.copyBuffer(staging_alloc->_buffer, ptr_alloc->_buffer,
                      vk::BufferCopy{0, offset, size});
-  end_command_buffer(cmd_buf);
 
   vk_staging_allocation temp_allocs{staging_alloc, nullptr};
-  _staging_allocs.insert(_timeline_value + 1, temp_allocs);
-  submit_command_buffer(cmd_buf);
+  _staging_allocs.insert(_timeline_value, temp_allocs);
+  end_command();
   cleanup_staging_buffers(temp_allocs, size, ptr);
 
   return make_success();
 }
 
 result vk_queue::wait() {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  flush();
+
   vk::Semaphore semaphore = *_semaphore;
 
   HIPSYCL_DEBUG_INFO << "vk_queue: wait on semaphore " << semaphore
@@ -755,6 +836,9 @@ result vk_queue::wait() {
 }
 
 result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  flush();
+
   auto evt = node->get_event();
   // Events of other queues, and events imported from a timeline semaphore of
   // the application, describe a timeline value the device can wait on. Other
@@ -771,11 +855,21 @@ result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
     return submit_external_wait_for(node);
   }
 
+  // The dependency may itself still be sitting in an open batch on a different
+  // queue, make sure it has actually been submitted before anything waits on
+  // it.
+  if (auto *node_evt = dynamic_cast<vk_node_event *>(evt.get())) {
+    node_evt->flush_node();
+  }
+
   _wait_deps.push_back(handle);
   return make_success();
 }
 
 result vk_queue::submit_external_wait_for(const dag_node_ptr &node) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  flush();
+
   const uint64_t wait_value = _timeline_value;
   const uint64_t signal_value = ++_timeline_value;
 
@@ -820,6 +914,12 @@ result vk_queue::submit_external_wait_for(const dag_node_ptr &node) {
 }
 
 result vk_queue::query_status(inorder_queue_status &status) {
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
+  // query_status() backs e.g. queue::is_empty() and queue-completion
+  // events; flush so a batch sitting open doesn't make this report
+  // "not complete" forever.
+  flush();
+
   const uint64_t counter = _semaphore.getCounterValue();
   status = inorder_queue_status{counter >= _timeline_value};
   return make_success();
@@ -848,7 +948,8 @@ result vk_queue::submit_sscp_kernel_from_code_object(
       error_info{"vk_queue: SSCP kernel launch was requested, but hipSYCL was "
                  "not built with Vulkan SSCP support."});
 #else
-  common::spin_lock_guard lock{_sscp_submission_spin_lock};
+  common::spin_lock_guard spin_lock{_sscp_submission_spin_lock};
+  std::lock_guard<std::recursive_mutex> lock{_mutex};
 
   _arg_mapper.construct_mapping(*kernel_info, args, arg_sizes, num_args);
 
@@ -967,7 +1068,7 @@ result vk_queue::submit_sscp_kernel_from_code_object(
   vk_kernel_uniform_descriptors &kernel_descriptors =
       kernel->create_kernel_descriptors();
 
-  vk::CommandBuffer cmd_buf = begin_command_buffer();
+  vk::CommandBuffer cmd_buf = begin_command(_profiling.has_value());
 
   // command-buffer must be in the recording state before we set push constants
   pipeline->set_args(cmd_buf, kernel_descriptors, _arg_mapper);
@@ -976,9 +1077,7 @@ result vk_queue::submit_sscp_kernel_from_code_object(
   HIPSYCL_DEBUG_INFO << "vk_queue: Attempting to submit SSCP kernel"
                      << std::endl;
   cmd_buf.dispatch(num_groups[0], num_groups[1], num_groups[2]);
-  end_command_buffer(cmd_buf);
-
-  submit_command_buffer(cmd_buf);
+  end_command();
 
   kernel_descriptors.set_completion_val(_semaphore, _timeline_value);
   on_kernel_launch_complete(kernel_name, obj);

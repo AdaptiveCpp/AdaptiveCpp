@@ -96,9 +96,7 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
 
 vk_queue::~vk_queue() {
   // Command-buffers and the query pools they reference must not be
-  // destroyed while still executing. wait() flushes any batched-but-
-  // unsubmitted command buffer first, so this also makes sure trailing
-  // batched work is not silently dropped.
+  // destroyed while still executing
   wait();
   _executing_cmd_bufs.clear();
 }
@@ -600,6 +598,8 @@ vk::CommandBuffer vk_queue::get_command_buffer() {
 }
 
 void vk_queue::retire_finished_cmd_bufs() {
+  // Cleanups objects for commands which have already completed.
+  //
   // Ordered map, so all finished command-buffers are at the front. Erasing
   // an entry also releases the profiling query pools it kept alive.
   const uint64_t counter = _semaphore.getCounterValue();
@@ -901,9 +901,6 @@ result vk_queue::submit_external_wait_for(const dag_node_ptr &node) {
 
 result vk_queue::query_status(inorder_queue_status &status) {
   std::lock_guard<std::recursive_mutex> lock{_mutex};
-  // query_status() backs e.g. queue::is_empty() and queue-completion
-  // events; flush so a batch sitting open doesn't make this report
-  // "not complete" forever.
   flush();
 
   const uint64_t counter = _semaphore.getCounterValue();

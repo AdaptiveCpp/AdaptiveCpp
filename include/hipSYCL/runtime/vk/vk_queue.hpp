@@ -104,14 +104,13 @@ private:
   // Get a command-buffer ready to append a user command to, opening a new
   // batch if none is open.
   // `isolated` requests a command buffer that is not shared with other
-  // operations: any currently open batch is flushed first, and the batch is
-  // submitted by the matching end_command() rather than being left open for
-  // further operations to join.
+  // operations. Any currently open batch is flushed first, and the batch is
+  // submitted by the matching end_command().
   vk::CommandBuffer begin_command(bool isolated = false);
 
   // Appends any follow-up commands to the command-buffer required after the
-  // user command, then submits the batch (see flush()) if it was begun
-  // isolated or has reached the configured batch size. Otherwise the batch is
+  // user command. Submits the batch if it was begun
+  // isolated or has reached the configured batch size, otherwise the batch is
   // left open for the next operation. Must pair with begin_command().
   void end_command();
 
@@ -168,17 +167,14 @@ private:
   std::vector<sycl::ext::acpp::vk_event_native_handle> _wait_deps;
   worker_thread _host_worker;
 
-  // Guards all command-buffer batching state below (and the command
-  // buffer pool), across the whole duration of an operation (not just
-  // individual bookkeeping updates): with batching, a command buffer may
-  // stay open (partially recorded) across multiple calls, and dag_manager
-  // can wait on / garbage-collect submitted nodes from a dedicated
-  // background thread concurrently with new submissions or an
-  // explicit wait() on another  thread.
+  // Guards the batching state below, the timeline value, and the command
+  // buffer pool. An open batch outlives a single submit call, so other threads
+  // can observe it via: wait()/query_status(), and other queues calling
+  // flush_value() via vk_node_event::flush_node() to submit a producer they
+  // depend on.
   //
-  // Recursive so that a cross-queue dependency resolved while
-  // already holding this queue's own lock (the cyclic-dependency case
-  // flush() guards against) does not deadlock against itself.
+  // Recursive because public entry points hold the lock for a whole operation
+  // and then call each other, e.g. submit_memset() -> flush().
   mutable std::recursive_mutex _mutex;
 
   // State of the command-buffer currently being recorded into, if any.
@@ -206,7 +202,7 @@ private:
     }
   };
 
-  // Configurable via env var. 0 means unlimited.
+  // Configurable via env var, 0 means unlimited.
   std::size_t _cmd_batch_size_limit = 1;
   cmd_batch _batch;
 

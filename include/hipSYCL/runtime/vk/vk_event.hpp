@@ -40,8 +40,7 @@ public:
 
   // Submits any open command-buffer batch for the command.
   // Must be called before anything waits on the semaphore
-  // reaching get_signal_val(), otherwise that wait could block forever if the
-  // command-buffer batch remains open and unsubmitted.
+  // reaching get_signal_val(), otherwise that wait could block forever.
   void flush_node() const;
 
   vk_queue *get_queue() const { return _queue; }

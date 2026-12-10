@@ -172,13 +172,11 @@ static void cross_queue_dependency(sycl::queue &q_a, sycl::queue &q_b) {
 
 // A queue going out of scope with an open/unflushed batch must not lose
 // work.
-static void destructor_flush(int *result_flag) {
+static sycl::event destructor_flush(int *result_flag) {
   sycl::queue q{sycl::property::queue::in_order{}};
   int *d = sycl::malloc_device<int>(1, q);
   q.single_task([=] { *d = 7; });
-  q.memcpy(result_flag, d, sizeof(int)); // intentionally not waited on here
-  // q (and its underlying vk_queue) is destroyed now, with the memcpy
-  // potentially still sitting in an open batch.
+  return q.memcpy(result_flag, d, sizeof(int));
 }
 
 int main() {
@@ -205,7 +203,8 @@ int main() {
 
   // CHECK: destructor_flush: PASS
   int flag = -1;
-  destructor_flush(&flag);
+  auto event = destructor_flush(&flag);
+  event.wait(); // destroying a sycl queue only flushes it, it does not block
   std::printf("destructor_flush: %s\n", flag == 7 ? "PASS" : "FAIL");
 
   return 0;

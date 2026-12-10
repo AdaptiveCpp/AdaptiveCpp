@@ -159,15 +159,15 @@ dependent operations (e.g. a 1000-iteration dependent-kernel loop, or a
 breadth-first search over a large graph).
 
 Set the `ACPP_RT_VK_CMD_BATCH_SIZE` environment variable to record
-several consecutive operations into a single command buffer/submission instead, separated by a
-`vkCmdPipelineBarrier` rather than a full semaphore round trip:
+several consecutive operations into a single command-buffer for submission instead,
+each operation is separated by a
+`vkCmdPipelineBarrier` rather than a full semaphore:
 
 ```sh
 # Batch up to 16 operations per command buffer
 $ ACPP_RT_VK_CMD_BATCH_SIZE=16 ./my_app
 
-# Batch everything up to the next blocking point (queue::wait(), a
-# profiled operation, a host-staged copy, or a cross-queue dependency)
+# Batch everything up to the next blocking point
 $ ACPP_RT_VK_CMD_BATCH_SIZE=0 ./my_app
 ```
 
@@ -179,7 +179,7 @@ so this is intentionally left for the user to tune:
 * Applications with long runs of dependent kernels/copies between
   synchronization points benefit the most from large or unbounded (`0`)
   batch size since there is little added latency risk as nothing is
-  waiting on  intermediate results.
+  waiting on intermediate results.
 * Applications that already synchronize frequently see a smaller benefit
   to batching, since each `wait()` forces a flush and the fixed cost
   of that specific round trip cannot be batched away. A small, bounded
@@ -189,10 +189,12 @@ so this is intentionally left for the user to tune:
 * Profiled operations (`sycl::queue` constructed with
   `property::queue::enable_profiling`), copies that need a temporary
   staging buffer (any copy where the host or device pointer is not an
-  existing Vulkan allocation), and the non-4-byte-aligned `memset`
-  fallback are always submitted as their own, unbatched command buffer,
-  regardless of this setting, since their correctness relies on the
-  existing one-command-buffer-per-operation synchronization.
+  existing Vulkan allocation) are always submitted as their own, unbatched
+  command buffer, regardless of this setting, since their correctness relies
+  on the existing one-command-buffer-per-operation synchronization.
+  A `memset` whose range is not 4-byte aligned uses a small staging buffer
+  for its unaligned edges. It is batched like other operations, but the
+  batch is flushed right after it so the staging buffer can be freed.
 
 ## Limitations
 
@@ -303,11 +305,16 @@ VkDescriptorBufferInfo buffer_info{allocation.buffer, allocation.offset,
                                    allocation.size};
 ```
 
-Two caveats apply when such a buffer is used by code outside of AdaptiveCpp:
+Caveats apply when such a buffer is used by code outside of AdaptiveCpp:
 
 * The buffers are created with `VK_SHARING_MODE_EXCLUSIVE`. If the application
   submits to a different queue family than the one AdaptiveCpp uses, it has to
   perform queue family ownership transfers.
+* The native buffer does not synchronize anything on its own. With
+  [command-buffer batching](#command-buffer-batching) enabled, work writing to
+  it may not have been submitted yet. Wait for the `sycl::event` (or use its
+  native handle as described in the next section) or call `queue::wait()`
+  before accessing the buffer from outside of AdaptiveCpp.
 * AdaptiveCpp only makes its writes available up to its own barriers. The
   application needs to insert a buffer memory barrier with the appropriate
   stage and access masks after waiting for AdaptiveCpp's work, and before
@@ -318,7 +325,10 @@ Two caveats apply when such a buffer is used by code outside of AdaptiveCpp:
 Events of the Vulkan backend are backed by timeline semaphores of the
 `VkDevice` that AdaptiveCpp has created for the device. AdaptiveCpp submits the
 operation before returning the handle, and the application can wait for it on
-the host:
+the host. This also holds when [command-buffer batching](#command-buffer-batching)
+is enabled: obtaining the native handle of an event flushes any open batch that
+the event is part of, so waiting for the handle never blocks on work that has
+not been submitted yet:
 
 ```c++
 sycl::event e = q.parallel_for(sycl::range<1>{1024},
@@ -529,7 +539,7 @@ once the configured batch size is reached or a blocking operation (a
 dependency) forces a flush. Every operation still gets its own timeline
 value when it is recorded, regardless of whether its batch has been
 submitted yet. Since timeline semaphores support waiting for the counter
-to reach or pass a target value. so an event for an operation still sitting
+to reach or pass a target value, an event for an operation still sitting
 in an open batch is satisfied once that batch's last operation is
 signalled.
 
@@ -544,9 +554,9 @@ submitted, otherwise the wait could never be satisfied.
 
 #### Host Threads
 
-Not all SYCL commands are implementation in command-buffer commands, e.g. `memset`
-needs to work with less than 4-bytes. In which case asynchronous host threads are
-used to perform the work, waiting for and signalling the queue semaphore from host.
+Not all SYCL commands are implemented purely as command-buffer commands, e.g.
+copies that go through a host-visible staging buffer need asynchronous host threads
+to wait for and signal the queue semaphore from the host.
 
 Host threads are also used to perform work that needs to be done after the device
 command has completed, but before we tell other SYCL commands the DAG node has

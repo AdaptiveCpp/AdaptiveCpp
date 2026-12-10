@@ -28,6 +28,9 @@
 
 namespace hipsycl {
 namespace sycl {
+
+template<typename DataT, std::size_t NumElements> class marray; // forward declaration
+
 namespace detail {
 
 
@@ -715,6 +718,50 @@ template<class T>
 HIPSYCL_BUILTIN bool __acpp_isunordered(T x, T y) noexcept
 {
   return __acpp_isnan(x) || __acpp_isnan(y);
+}
+
+template<class T>
+HIPSYCL_BUILTIN auto __acpp_all(T x) noexcept
+{
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (!x[i]) {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        bool all_msb_set = true;
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (x[i] >= 0) {
+                all_msb_set = false;
+                break;
+            }
+        }
+        return static_cast<int>(all_msb_set);
+    }
+}
+
+template<class T>
+HIPSYCL_BUILTIN auto __acpp_any(T x) noexcept
+{
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (x[i]) {
+                return true;
+            }
+        }
+        return false;
+    } else {
+        bool no_msb_set = true;
+        for (size_t i = 0; i < T::size(); ++i) {
+            if (x[i] < 0) {
+                no_msb_set = false;
+                break;
+            }
+        }
+        return static_cast<int>(!no_msb_set);
+    }
 }
 
 }

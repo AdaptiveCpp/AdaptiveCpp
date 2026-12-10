@@ -22,12 +22,20 @@
 
 #include "export.hpp"
 
+#ifdef _WIN32
+#include <optional>
+#endif
+
 
 namespace hipsycl {
 namespace common::settings {
 
 
 namespace detail {
+
+#ifdef _WIN32
+std::optional<std::string> get_path_environment_variable(const std::string& name);
+#endif
 
 inline std::string
 generate_configuration_identifier(const std::string &name,
@@ -53,6 +61,9 @@ private:
   void load_file(const std::string& filename);
   std::unordered_map<std::string, std::string> _values;
 };
+
+ACPP_COMMON_EXPORT bool try_retrieve_path_setting(const std::string& name,
+                                                  std::string& out);
 
 template<class T>
 bool try_retrieve_environment_variable(const std::string& name, T& out) {

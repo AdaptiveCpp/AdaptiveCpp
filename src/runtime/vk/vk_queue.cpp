@@ -14,6 +14,8 @@
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_event.hpp"
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
+#include <algorithm>
+#include <array>
 #include <exception>
 
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
@@ -652,24 +654,30 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
   assert(ptr_alloc->_base_ptr.has_value());
   const auto offset = ptr - ptr_alloc->_base_ptr.value();
 
+  // fillBuffer repeats a 32-bit word; replicate the byte into all four bytes.
+  const uint32_t fill_pattern = static_cast<uint32_t>(pattern) * 0x01010101u;
   if (size % 4 == 0 && offset % 4 == 0) {
     HIPSYCL_DEBUG_INFO << "vk_queue: Attempting to submit fill command"
                        << std::endl;
     vk::CommandBuffer cmd_buf = begin_command_buffer();
-
-    // fillBuffer repeats a 32-bit word; replicate the byte into all four bytes.
-    const uint32_t fill_pattern = static_cast<uint32_t>(pattern) * 0x01010101u;
     cmd_buf.fillBuffer(ptr_alloc->_buffer, offset, size, fill_pattern);
     end_command_buffer(cmd_buf);
     submit_command_buffer(cmd_buf);
     return make_success();
   }
 
-  // Unlike fillBuffer, copyBuffer supports arbitrary byte ranges. Fill a
-  // host-coherent staging buffer so the destination need not be host-visible.
+  // Use fillBuffer for the aligned middle and copyBuffer for the edges.
+  // Clamp the prefix for short ranges that end before the next aligned word.
+  const size_t prefix_size = std::min<size_t>(size, (4 - offset % 4) % 4);
+  const size_t aligned_size = (size - prefix_size) / 4 * 4;
+  const size_t suffix_size = size - prefix_size - aligned_size;
+  const size_t staging_size = prefix_size + suffix_size;
+
+  // Only the edges need host-coherent staging memory (at most six bytes),
+  // regardless of the total range size or destination memory visibility.
   vk_alloc_info *staging_alloc = nullptr;
   try {
-    staging_alloc = allocator->staging_allocate(size);
+    staging_alloc = allocator->staging_allocate(staging_size);
   } catch (const std::exception &e) {
     // Leave the timeline unchanged and do not enqueue work on allocation failure.
     return make_error(
@@ -707,8 +715,8 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
       profiling->start_time->take_host_timestamp();
     }
 
-    void *vptr = staging_alloc->_dev_mem.mapMemory(0, size);
-    std::memset(vptr, pattern, size);
+    void *vptr = staging_alloc->_dev_mem.mapMemory(0, staging_size);
+    std::memset(vptr, pattern, staging_size);
     staging_alloc->_dev_mem.unmapMemory();
 
     vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
@@ -720,14 +728,29 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
   });
 
   vk::CommandBuffer cmd_buf = begin_command_buffer();
+  if (aligned_size > 0) {
+    cmd_buf.fillBuffer(ptr_alloc->_buffer, offset + prefix_size, aligned_size,
+                       fill_pattern);
+  }
+
+  std::array<vk::BufferCopy, 2> copy_regions;
+  uint32_t num_copy_regions = 0;
+  if (prefix_size > 0) {
+    copy_regions[num_copy_regions++] = vk::BufferCopy{0, offset, prefix_size};
+  }
+  if (suffix_size > 0) {
+    copy_regions[num_copy_regions++] =
+        vk::BufferCopy{prefix_size, offset + prefix_size + aligned_size,
+                       suffix_size};
+  }
   cmd_buf.copyBuffer(staging_alloc->_buffer, ptr_alloc->_buffer,
-                     vk::BufferCopy{0, offset, size});
+                     num_copy_regions, copy_regions.data());
   end_command_buffer(cmd_buf);
 
   vk_staging_allocation temp_allocs{staging_alloc, nullptr};
   _staging_allocs.insert(_timeline_value + 1, temp_allocs);
   submit_command_buffer(cmd_buf);
-  cleanup_staging_buffers(temp_allocs, size, ptr);
+  cleanup_staging_buffers(temp_allocs, staging_size, ptr);
 
   return make_success();
 }

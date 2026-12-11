@@ -552,7 +552,7 @@ public:
   }
 
   int get_min_ops_per_offload_decision() const {
-    return _min_time_per_offload_decision;
+    return _min_ops_per_offload_decision;
   }
 private:
   double _min_time_per_offload_decision;

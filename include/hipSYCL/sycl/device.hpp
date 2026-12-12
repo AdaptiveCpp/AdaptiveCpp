@@ -807,6 +807,34 @@ HIPSYCL_SPECIALIZE_GET_INFO(device, reference_count)
   return 1;
 }
 
+HIPSYCL_SPECIALIZE_GET_INFO(device, atomic_memory_order_capabilities)
+{
+  return rt::extract_capability_list<memory_order>(
+      get_rt_device()->get_property(
+          rt::device_uint_list_property::atomic_memory_order_capabilities));
+}
+
+HIPSYCL_SPECIALIZE_GET_INFO(device, atomic_fence_order_capabilities)
+{
+  return rt::extract_capability_list<memory_order>(
+      get_rt_device()->get_property(
+          rt::device_uint_list_property::atomic_fence_order_capabilities));
+}
+
+HIPSYCL_SPECIALIZE_GET_INFO(device, atomic_memory_scope_capabilities)
+{
+  return rt::extract_capability_list<memory_scope>(
+      get_rt_device()->get_property(
+          rt::device_uint_list_property::atomic_memory_scope_capabilities));
+}
+
+HIPSYCL_SPECIALIZE_GET_INFO(device, atomic_fence_scope_capabilities)
+{
+  return rt::extract_capability_list<memory_scope>(
+      get_rt_device()->get_property(
+          rt::device_uint_list_property::atomic_fence_scope_capabilities));
+}
+
 template<>
 inline typename info::device::AdaptiveCpp_priority_range::return_type
 sycl::device::get_info<info::device::AdaptiveCpp_priority_range>() const {

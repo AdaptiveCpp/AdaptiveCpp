@@ -11,9 +11,13 @@
 #ifndef HIPSYCL_HARDWARE_HPP
 #define HIPSYCL_HARDWARE_HPP
 
+#include <cstddef>
+#include <initializer_list>
 #include <string>
+#include <vector>
 
 #include "device_id.hpp"
+#include "hipSYCL/sycl/libkernel/memory.hpp"
 
 namespace hipsycl {
 namespace rt {
@@ -110,8 +114,34 @@ enum class device_uint_property {
 };
 
 enum class device_uint_list_property {
-  sub_group_sizes
+  sub_group_sizes,
+  atomic_memory_order_capabilities,
+  atomic_memory_scope_capabilities,
+  atomic_fence_order_capabilities,
+  atomic_fence_scope_capabilities
 };
+
+// atomic_*_capabilities lists hold sycl::memory_order or sycl::memory_scope
+// values.
+template <class Enum>
+std::vector<std::size_t>
+make_capability_list(std::initializer_list<Enum> values) {
+  std::vector<std::size_t> result;
+  result.reserve(values.size());
+  for (Enum v : values)
+    result.push_back(static_cast<std::size_t>(v));
+  return result;
+}
+
+template <class Enum>
+std::vector<Enum>
+extract_capability_list(const std::vector<std::size_t> &values) {
+  std::vector<Enum> result;
+  result.reserve(values.size());
+  for (std::size_t v : values)
+    result.push_back(static_cast<Enum>(v));
+  return result;
+}
 
 class hardware_context
 {

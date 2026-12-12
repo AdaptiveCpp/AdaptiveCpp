@@ -589,6 +589,18 @@ BOOST_AUTO_TEST_CASE(memset_device_byte_ranges) {
   sycl::free(mem, q);
 }
 
+static void check_memset_result(const std::vector<unsigned char> &actual,
+                                const std::vector<unsigned char> &expected) {
+  BOOST_REQUIRE_EQUAL(actual.size(), expected.size());
+  const auto [got, want] =
+      std::mismatch(actual.begin(), actual.end(), expected.begin());
+  if (got != actual.end()) {
+    BOOST_ERROR("byte=" << (got - actual.begin())
+                        << ", expected=" << static_cast<unsigned>(*want)
+                        << ", got=" << static_cast<unsigned>(*got));
+  }
+}
+
 BOOST_AUTO_TEST_CASE(memset_device_large_byte_ranges) {
   sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
   if (!q.get_device().has(sycl::aspect::usm_device_allocations))
@@ -619,8 +631,7 @@ BOOST_AUTO_TEST_CASE(memset_device_large_byte_ranges) {
           q.memcpy(host_mem.data(), mem, test_size);
           q.wait_and_throw();
 
-          BOOST_TEST(
-              std::equal(host_mem.begin(), host_mem.end(), expected.begin()));
+          check_memset_result(host_mem, expected);
         }
       }
     }
@@ -666,7 +677,7 @@ BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
   }
   q.memcpy(host_mem.data(), mem, test_size, dependency).wait_and_throw();
 
-  BOOST_TEST(std::equal(host_mem.begin(), host_mem.end(), expected.begin()));
+  check_memset_result(host_mem, expected);
 
   sycl::free(mem, q);
 }

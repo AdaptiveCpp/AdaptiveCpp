@@ -16,7 +16,10 @@
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <cstring>
 #include <exception>
+#include <memory>
 
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
 #include "hipSYCL/compiler/llvm-to-backend/clspv/LLVMToCLSPVFactory.hpp"
@@ -673,59 +676,22 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
   const size_t suffix_size = size - prefix_size - aligned_size;
   const size_t staging_size = prefix_size + suffix_size;
 
-  // Only the edges need host-coherent staging memory (at most six bytes),
-  // regardless of the total range size or destination memory visibility.
-  vk_alloc_info *staging_alloc = nullptr;
+  // Only the edges need host-coherent staging memory (at most six bytes).
+  // The buffer is private to this submission, so we can fill it immediately.
+  std::unique_ptr<vk_alloc_info> staging_alloc;
   try {
-    staging_alloc = allocator->staging_allocate(staging_size);
-  } catch (const std::exception &e) {
-    // Leave the timeline unchanged and do not enqueue work on allocation failure.
-    return make_error(
-        __acpp_here(),
-        error_info{std::string{"vk_queue: could not allocate memset staging buffer: "} +
-                       e.what(),
-                   error_type::memory_allocation_error});
-  }
-
-  // Need to snapshot these values now, as _timeline_value may change
-  // by the time the async function is invoked.
-  const uint64_t wait_value = _timeline_value;
-  const uint64_t signal_value = ++_timeline_value;
-
-  _host_worker([=, profiling = _profiling]() mutable {
-    vk::Semaphore semaphore = *_semaphore;
-
-    HIPSYCL_DEBUG_INFO << "vk_queue: memset async thread WAIT "
-                       << "semaphore " << semaphore << " wait value "
-                       << wait_value << std::endl;
-    vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
-    vk::Result wait_ret_code;
-    do {
-      wait_ret_code =
-          _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
-    } while (vk::Result::eTimeout == wait_ret_code);
-
-    if (wait_ret_code != vk::Result::eSuccess) {
-      std::string err_msg("Semaphore wait failed with unexpected return code ");
-      err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
-      print_error(__acpp_here(), error_info{err_msg});
-    }
-
-    if (profiling && profiling->start_time) {
-      profiling->start_time->take_host_timestamp();
-    }
-
+    staging_alloc.reset(allocator->staging_allocate(staging_size));
     void *vptr = staging_alloc->_dev_mem.mapMemory(0, staging_size);
     std::memset(vptr, pattern, staging_size);
     staging_alloc->_dev_mem.unmapMemory();
-
-    vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
-    _dev_ctx->get_device().signalSemaphore(signal_info);
-
-    HIPSYCL_DEBUG_INFO << "vk_queue: memset async thread SIGNAL "
-                       << "semaphore " << semaphore << " signal value "
-                       << signal_value << std::endl;
-  });
+  } catch (const std::exception &e) {
+    return make_error(
+        __acpp_here(),
+        error_info{
+            std::string{"vk_queue: could not prepare memset staging buffer: "} +
+                e.what(),
+            error_type::memory_allocation_error});
+  }
 
   vk::CommandBuffer cmd_buf = begin_command_buffer();
   if (aligned_size > 0) {
@@ -743,12 +709,14 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
         vk::BufferCopy{prefix_size, offset + prefix_size + aligned_size,
                        suffix_size};
   }
+  assert(num_copy_regions > 0);
   cmd_buf.copyBuffer(staging_alloc->_buffer, ptr_alloc->_buffer,
                      num_copy_regions, copy_regions.data());
   end_command_buffer(cmd_buf);
 
-  vk_staging_allocation temp_allocs{staging_alloc, nullptr};
+  vk_staging_allocation temp_allocs{staging_alloc.get(), nullptr};
   _staging_allocs.insert(_timeline_value + 1, temp_allocs);
+  staging_alloc.release();
   submit_command_buffer(cmd_buf);
   cleanup_staging_buffers(temp_allocs, staging_size, ptr);
 

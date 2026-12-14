@@ -129,9 +129,9 @@ bool test_vec3_equals(sycl::queue &q) {
   return ok;
 }
 
-// LLVM keeps a copy of vec<int8_t, 16> in one i128 and of marray<bool, 2> in
-// one i16, and reads each element with lshr + trunc. This covers trunc
-// i128 -> i8 and trunc i16 -> i1 on Metal
+// LLVM keeps a copy of vec<int8_t, 16> and vec<int16_t, 8> in one i128 and of
+// marray<bool, 2> in one i16, and reads each element with lshr + trunc. This
+// covers trunc i128 -> i8, trunc i128 -> i16 and trunc i16 -> i1 on Metal
 template <class T> bool any_negative(T x) {
   for (size_t i = 0; i < T::size(); ++i) {
     if (x[i] < 0) {
@@ -152,17 +152,24 @@ template <class T> bool any_true(T x) {
 
 bool test_vec_trunc(sycl::queue &q) {
   using i8_16 = sycl::vec<int8_t, 16>;
+  using i16_8 = sycl::vec<int16_t, 8>;
   using bool_2 = sycl::marray<bool, 2>;
   i8_16 host_v[2];
+  i16_8 host_w[2];
   bool_2 host_b[2] = {bool_2{false, false}, bool_2{false, true}};
-  uint8_t host_r[4] = {};
+  uint8_t host_r[6] = {};
   for (int k = 0; k < 16; ++k)
     host_v[0][k] = host_v[1][k] = k;
   host_v[1][5] = -1;
+  for (int k = 0; k < 8; ++k)
+    host_w[0][k] = host_w[1][k] = k;
+  host_w[1][6] = -1;
   i8_16 *v = sycl::malloc_device<i8_16>(2, q);
+  i16_8 *w = sycl::malloc_device<i16_8>(2, q);
   bool_2 *b = sycl::malloc_device<bool_2>(2, q);
-  uint8_t *r = sycl::malloc_device<uint8_t>(4, q);
+  uint8_t *r = sycl::malloc_device<uint8_t>(6, q);
   q.memcpy(v, host_v, sizeof(host_v));
+  q.memcpy(w, host_w, sizeof(host_w));
   q.memcpy(b, host_b, sizeof(host_b));
   q.wait();
 
@@ -170,12 +177,15 @@ bool test_vec_trunc(sycl::queue &q) {
     for (int c = 0; c < 2; ++c) {
       r[c] = any_negative(v[c]);
       r[2 + c] = any_true(b[c]);
+      r[4 + c] = any_negative(w[c]);
     }
   }).wait();
 
   q.memcpy(host_r, r, sizeof(host_r)).wait();
-  bool ok = host_r[0] == 0 && host_r[1] == 1 && host_r[2] == 0 && host_r[3] == 1;
+  bool ok = host_r[0] == 0 && host_r[1] == 1 && host_r[2] == 0 &&
+            host_r[3] == 1 && host_r[4] == 0 && host_r[5] == 1;
   sycl::free(v, q);
+  sycl::free(w, q);
   sycl::free(b, q);
   sycl::free(r, q);
   return ok;

@@ -29,7 +29,12 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <llvm/Passes/PassBuilder.h>
+#if (LLVM_VERSION_MAJOR < 22) || (defined(ROCM_CLANG_VERSION_MAJOR) && (ROCM_CLANG_VERSION_MAJOR == 7) && (ROCM_CLANG_VERSION_MINOR == 2))
 #include <llvm/Passes/PassPlugin.h>
+#else
+#include <llvm/Plugins/PassPlugin.h>
+#endif
+
 
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
@@ -231,6 +236,7 @@ inline typename __pointer_type<To, From>::type __pointer_cast(From ptr) {
 uint __simd_size [[threads_per_simdgroup]];
 uint __simd_group_id [[simdgroup_index_in_threadgroup]];
 uint __simd_lane_id [[thread_index_in_simdgroup]];
+uint __simd_num_groups [[simdgroups_per_threadgroup]];
 
 uint3 __acpp_sscp_metal_group_id [[threadgroup_position_in_grid]];
 uint3 __acpp_sscp_metal_num_groups [[threadgroups_per_grid]];
@@ -240,6 +246,7 @@ uint3 __acpp_sscp_metal_local_size [[threads_per_threadgroup]];
 threadgroup void * constant __acpp_sscp_metal_dynamic_local_memory [[threadgroup(0)]];
 constant uint& constant __acpp_sscp_metal_dynamic_local_memory_size [[buffer(0)]];
 constant long& constant __acpp_sscp_metal_gpu_to_host_addr_diff [[buffer(1)]];
+device uint* constant __acpp_sscp_metal_atomic64_lock_base [[buffer(2)]];
 
 )__";
 
@@ -276,6 +283,7 @@ bool MetalEmitter::emitFunction(Function& F, const Node& node) {
 
   bool success = emitArgStruct(F) &&
     emitSignature(F) &&
+    emitThreadgroupGlobals(F) &&
     emitDeclarations() &&
     emitNode(node, 1);
 
@@ -438,61 +446,25 @@ void MetalEmitter::emitIntrinsicHelpers() {
   inline int __as_signed(bool value) {
     return value ? -1 : 0;
   }
-)__";
 
-  os << R"__(
-struct i48u {
-  packed_ushort3 w;
-  i48u() : w(packed_ushort3(0,0,0)) {}
-  explicit i48u(packed_ushort3 ww) : w(ww) {}
-  explicit i48u(ushort x) : w(packed_ushort3(x, 0, 0)) {}
-  explicit i48u(uint x)
-  : w(packed_ushort3((ushort)(x & 0xffffu),
-                     (ushort)((x >> 16) & 0xffffu),
-                     0))
-  {}
-  explicit i48u(ulong x)
-  : w(packed_ushort3((ushort)(x & 0xfffful),
-                     (ushort)((x >> 16) & 0xfffful),
-                     (ushort)((x >> 32) & 0xfffful)))
-  {}
-
-  friend inline i48u operator|(i48u a, i48u b) {
-    return i48u(packed_ushort3((ushort)(a.w[0] | b.w[0]),
-                               (ushort)(a.w[1] | b.w[1]),
-                               (ushort)(a.w[2] | b.w[2])));
+  inline bool __u128_lt(uint4 a, uint4 b) {
+    if (a.w != b.w) return a.w < b.w;
+    if (a.z != b.z) return a.z < b.z;
+    if (a.y != b.y) return a.y < b.y;
+    return a.x < b.x;
   }
 
-  friend inline i48u operator<<(i48u a, uint bits) {
-    uint s = bits >> 4; // /16
-    if ((bits & 0xFu) != 0) {
-      ulong x = a.to_ulong();
-      x = (x << bits) & 0x0000FFFFFFFFFFFFul;
-      return i48u(x);
-    }
-    if (s == 0) return a;
-    if (s == 1) return i48u(packed_ushort3(0, a.w[0], a.w[1]));
-    if (s == 2) return i48u(packed_ushort3(0, 0, a.w[0]));
-    return i48u(); // >=48 => 0
+  inline bool __i128_lt(uint4 a, uint4 b) {
+    if (a.w != b.w) return as_type<int>(a.w) < as_type<int>(b.w);
+    return __u128_lt(a, b);
   }
 
-  friend inline i48u operator>>(i48u a, uint bits) {
-    uint s = bits >> 4; // /16
-    if ((bits & 0xFu) != 0) {
-      ulong x = a.to_ulong();
-      x = (x >> bits);
-      return i48u(x);
-    }
-    if (s == 0) return a;
-    if (s == 1) return i48u(packed_ushort3(a.w[1], a.w[2], 0));
-    if (s == 2) return i48u(packed_ushort3(a.w[2], 0, 0));
-    return i48u(); // >=48 => 0
+  inline uint4 __u128_lshr(uint4 a, uint n) {
+    for (; n >= 32; n -= 32) a = uint4(a.y, a.z, a.w, 0);
+    if (n == 0) return a;
+    return uint4((a.x >> n) | (a.y << (32 - n)), (a.y >> n) | (a.z << (32 - n)),
+                 (a.z >> n) | (a.w << (32 - n)), a.w >> n);
   }
-
-  inline ulong to_ulong() const {
-    return (ulong)w[0] | ((ulong)w[1] << 16) | ((ulong)w[2] << 32);
-  }
-};
 )__";
 
   os << "\n";
@@ -531,7 +503,7 @@ bool MetalEmitter::emitSignature(Function& F) {
   os << returnType << " " << F.getName().str() << " (";
 
   bool first = true;
-  int bufIdx = 2; // index=0 is reserved for dynamic local memory size, index=1 for host-to-device address difference, so start from 2
+  int bufIdx = 3; // 0: local memory size, 1: address delta, 2: atomic64 locks
   if (useArgStruct) {
     first = false;
     os << "device " << inputStructName << "& __args [[buffer(" << bufIdx++ << ")]]";
@@ -619,6 +591,24 @@ bool MetalEmitter::emitDeclarations() {
     os << indent(1) << ty << " " << name << ";\n";
   }
   os << "\n";
+  return true;
+}
+
+// MSL allows threadgroup variables only in kernel scope. This works because all
+// functions are inlined into kernels, if not, MSL fails to compile (fix separately)
+bool MetalEmitter::emitThreadgroupGlobals(const Function& F) {
+  for (const GlobalVariable& GV : M.globals()) {
+    if (GV.getAddressSpace() != 3) {
+      continue;
+    }
+    for (const User* U : GV.users()) {
+      auto* I = dyn_cast<Instruction>(U);
+      if (I && I->getFunction() == &F) {
+        os << indent(1) << "threadgroup " << mapType(GV.getValueType()) << " " << valueName(&GV) << ";\n";
+        break;
+      }
+    }
+  }
   return true;
 }
 
@@ -923,16 +913,16 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
       const char* fmt;
     };
     CastEntry table[] = {
-      // trunc i128 -> i32
+      // trunc i128 -> i8, i16, i32
+      {"uint4", "uchar",  "(uchar){src}.x"},
+      {"uint4", "ushort", "(ushort){src}.x"},
       {"uint4", "uint",  "{src}.x"},
-      // truct i128 -> i48u
-      {"uint4", "i48u", "i48u(packed_ushort3({src}.x, {src}.y, {src}.z))"},
       // trunc i128 -> i64
       {"uint4", "ulong", "as_type<ulong>({src}.xy)"},
+      // zext i8 -> i128
+      {"uchar", "uint4", "uint4((uint){src}, 0u, 0u, 0u)"},
       // zext i32 -> i128
       {"uint",  "uint4", "uint4({src}, 0u, 0u, 0u)"},
-      // zext i48u -> i128
-      {"i48u",  "uint4", "uint4({src}.w[0], {src}.w[1], {src}.w[2], 0u)"},
       // zext i64 -> i128
       {"ulong", "uint4", "uint4(as_type<uint2>({src}), 0u, 0u)"},
     };
@@ -993,6 +983,8 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
     os << indent(level) << name << " = (" << destSigned << ") " << src << "; // " << instToString(*CI) << "\n";
   } else if (srcType == "uint4" || destType == "uint4") {
     return emitUint4Cast();
+  } else if (isa<TruncInst>(CI) && CI->getDestTy()->isIntOrIntVectorTy(1)) {
+    os << indent(level) << name << " = (" << destType << ")(" << src << " & 1); // " << instToString(*CI) << "\n";
   } else {
     os << indent(level) << name << " = (" << destType << ") " << src << "; // " << instToString(*CI) << "\n";
   }
@@ -1046,7 +1038,10 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
       os << indent(level) << name << " = as_type<" << resultType << ">((__as_signed(" << lhs << ")) % (__as_signed(" << rhs << ")));\n";
       break;
     case Instruction::FRem:
-      os << indent(level) << name << " = fmod(" << lhs << ", " << rhs << ");\n";
+      // fast::fmod is inexact; precise::fmod has no half vector overloads
+      os << indent(level) << name << " = "
+         << (BO->getType()->getScalarType()->isFloatTy() ? "precise::" : "")
+         << "fmod(" << lhs << ", " << rhs << ");\n";
       break;
 
     case Instruction::Shl:
@@ -1055,7 +1050,9 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
         auto _x = lhs + ".x";
         auto _y = lhs + ".y";
         auto _z = lhs + ".z";
-        if (shiftAmount == 32) {
+        if (shiftAmount == 0) {
+          os << indent(level) << name << " = " << lhs << "; //" << instToString(*BO) << "\n";
+        } else if (shiftAmount == 32) {
           os << indent(level) << name << " = uint4(0," << _x << "," << _y << "," << _z << "); //" << instToString(*BO) << "\n";
         } else if (shiftAmount == 64) {
           os << indent(level) << name << " = uint4(0,0," << _x << "," << _y << "); //" << instToString(*BO) << "\n";
@@ -1074,7 +1071,9 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
         auto _z = lhs + ".z";
         auto _w = lhs + ".w";
         auto sign = "as_type<uint>(__as_signed(" + lhs + ".w) >> 31)";
-        if (shiftAmount == 32) {
+        if (shiftAmount == 0) {
+          os << indent(level) << name << " = " << lhs << "; // " << instToString(*BO) << "\n";
+        } else if (shiftAmount == 32) {
           os << indent(level) << name << " = uint4(" << _y << "," << _z << "," << _w << "," << sign << "); // " << instToString(*BO) << "\n";
         } else if (shiftAmount == 64) {
           os << indent(level) << name << " = uint4(" << _z << "," << _w << "," << sign << "," << sign << "); // " << instToString(*BO) << "\n";
@@ -1094,12 +1093,16 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
         auto _y = lhs + ".y";
         auto _z = lhs + ".z";
         auto _w = lhs + ".w";
-        if (shiftAmount == 32) {
+        if (shiftAmount == 0) {
+          os << indent(level) << name << " = " << lhs << "; // " << instToString(*BO) << "\n";
+        } else if (shiftAmount == 32) {
           os << indent(level) << name << " = uint4(" << _y << "," << _z << "," << _w << ",0); // " << instToString(*BO) << "\n";
         } else if (shiftAmount == 64) {
           os << indent(level) << name << " = uint4(" << _z << "," << _w << ",0,0); // " << instToString(*BO) << "\n";
         } else if (shiftAmount == 96) {
           os << indent(level) << name << " = uint4(" << _w << ",0,0,0); // " << instToString(*BO) << "\n";
+        } else if (shiftAmount < 128) {
+          os << indent(level) << name << " = __u128_lshr(" << lhs << ", " << shiftAmount << "); // " << instToString(*BO) << "\n";
         } else {
           errorMsg = "ERROR: Unsupported uint4 logical right shift amount: " + rhs;
         }
@@ -1136,6 +1139,19 @@ void MetalEmitter::emitICmpInstruction(const ICmpInst* IC, const std::string& na
   auto resultType = mapType(IC->getType());
 
   const bool isWide = isWideInteger(IC->getOperand(0)->getType());
+
+  if (isWide && !IC->isEquality()) {
+    // a > b == b < a, a <= b == !(b < a), a >= b == !(a < b)
+    const auto pred = IC->getPredicate();
+    const bool swap = pred == ICmpInst::ICMP_UGT || pred == ICmpInst::ICMP_SGT ||
+                      pred == ICmpInst::ICMP_ULE || pred == ICmpInst::ICMP_SLE;
+    const bool negate = pred == ICmpInst::ICMP_UGE || pred == ICmpInst::ICMP_SGE ||
+                        pred == ICmpInst::ICMP_ULE || pred == ICmpInst::ICMP_SLE;
+    os << indent(level) << name << " = " << (negate ? "!" : "")
+       << (IC->isSigned() ? "__i128_lt(" : "__u128_lt(")
+       << (swap ? rhs : lhs) << ", " << (swap ? lhs : rhs) << ");\n";
+    return;
+  }
 
   switch (IC->getPredicate()) {
     case ICmpInst::ICMP_EQ:
@@ -1507,8 +1523,6 @@ std::string MetalEmitter::mapType(const Type* T) {
       return typeCache[T] = "ushort";
     } else if (bitWidth == 32) {
       return typeCache[T] = "uint";
-    } else if (bitWidth == 48) {
-      return typeCache[T] = "i48u";
     } else if (bitWidth == 64) {
       return typeCache[T] = "ulong";
     } else if (bitWidth == 128) {

@@ -2,7 +2,7 @@ name: macOS Vulkan backend
 
 on: [push, pull_request]
 env:
-  clspv_commit: '3d017c6d751cdabed1a5051b20c6bf5f71e8fd32'
+  clspv_commit: '7d2f6f83443583d3572e2508e523b66a02816259'
 jobs:
   build_vulkan:
     name: Vulkan backend macOS
@@ -106,6 +106,11 @@ jobs:
       run: |
         cd ${GITHUB_WORKSPACE}/build/tests-sscp
         ACPP_VISIBILITY_MASK="vk" ./sycl_tests
+
+    - name: run runtime tests
+      run: |
+        cd ${GITHUB_WORKSPACE}/build/tests-sscp
+        ACPP_VISIBILITY_MASK="vk" ./rt_tests
 
     - name: run lit SSCP tests
       run: |

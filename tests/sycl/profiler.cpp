@@ -11,6 +11,7 @@
 
 #include "sycl_test_suite.hpp"
 #include <boost/test/tools/old/interface.hpp>
+#include <chrono>
 
 BOOST_FIXTURE_TEST_SUITE(profiler_tests, reset_device_fixture)
 
@@ -102,7 +103,20 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
     // t12 > t11.
     // The same thing could in principle happen when comparing submission time
     // with command end time, but hopefully this is less likely.
-    BOOST_CHECK(t11 <= t13 && t12 <= t13);
+    //
+    // Additionally measurements have shown that on discrete GPUs the submission
+    // timestamp is unreliable due to a drift between host and the device clock
+    // therefore we disable these tests.
+    auto check_submit_cmdbegin_cmdend = [&]( uint64_t submission,uint64_t buffer_begin, uint64_t buffer_end){
+      auto backend = queue.get_device().get_backend();
+      if (backend == sycl::backend::cuda || backend == sycl::backend::hip) {
+        return buffer_begin <= buffer_end;
+      }else {
+        return submission <= buffer_end && buffer_begin <= buffer_end;
+      }
+    };
+
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t11, t12, t13));
 
     auto evt2 = queue.submit([&](sycl::handler &cgh) {
       auto acc = buf1.get_access<sycl::access::mode::discard_write>(cgh);
@@ -123,7 +137,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t23 =
         evt2.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t21 <= t23 && t22 <= t23);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t21, t22, t23));
 
     auto t31 = evt3.get_profiling_info<
         sycl::info::event_profiling::command_submit>();
@@ -131,7 +145,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t33 =
         evt3.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t31 <= t33 && t32 <= t33);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t31, t32, t33));
     BOOST_CHECK(t21 <= t31 && t23 <= t32);
 
     auto evt4 = queue.submit([&](sycl::handler &cgh) {
@@ -150,7 +164,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t53 =
         evt5.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t51 <= t53 && t52 <= t53);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t51, t52, t53));
 
     // re-ordered
     auto t41 = evt4.get_profiling_info<
@@ -159,7 +173,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t43 =
         evt4.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t41 <= t43 && t42 <= t43);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t41, t42, t43));
 
     // usm
     const bool use_shared_alloc =
@@ -177,7 +191,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t63 =
         evt6.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t61 <= t63 && t62 <= t63);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t61, t62, t63));
 
     auto evt7 = queue.submit(
         [&](sycl::handler &cgh) { cgh.memcpy(dest, src, sizeof src); });
@@ -187,7 +201,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
         sycl::info::event_profiling::command_start>();
     auto t73 =
         evt7.get_profiling_info<sycl::info::event_profiling::command_end>();
-    BOOST_CHECK(t71 <= t73 && t72 <= t73);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t71, t72, t73));
 
     auto evt8 = queue.submit(
         [&](sycl::handler &cgh) { cgh.prefetch(dest, sizeof src); });
@@ -198,7 +212,7 @@ BOOST_AUTO_TEST_CASE(queue_profiling)
     auto t83 =
         evt8.get_profiling_info<sycl::info::event_profiling::command_end>();
     // run time may be zero if prefetching is a no-op
-    BOOST_CHECK(t81 <= t83 && t82 <= t83);
+    BOOST_CHECK(check_submit_cmdbegin_cmdend(t81, t82, t83));
 
     sycl::free(src, queue);
     sycl::free(dest, queue);
@@ -225,5 +239,72 @@ BOOST_AUTO_TEST_CASE(queue_profiling_update_host_supported)
   }
 }
 
+// Profiled durations must be consistent with host wall-clock time, e.g. device
+// timestamp ticks must be converted to nanoseconds.
+BOOST_AUTO_TEST_CASE(queue_profiling_duration_vs_wall_clock) {
+  if (default_device_supports_profiling()) {
+    sycl::queue queue{
+        sycl::property_list{sycl::property::queue::in_order{},
+                            sycl::property::queue::enable_profiling{}}};
+    constexpr size_t n = 4 * 1024 * 1024;
+    float *data = sycl::malloc_device<float>(n, queue);
+    auto launch = [&]() {
+      return queue.parallel_for(sycl::range<1>{n}, [=](sycl::id<1> idx) {
+        float x = idx[0];
+        for (int r = 0; r < 256; ++r)
+          x = x * 1.0001f + 0.5f;
+        data[idx] = x;
+      });
+    };
+    launch().wait(); // warmup
+
+    // Measure several back-to-back launches so that the profiled span from
+    // the first start to the last end is dominated by device execution and
+    // comparable to host wall-clock time.
+    constexpr int num_launches = 10;
+    std::vector<sycl::event> events;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < num_launches; ++i)
+      events.push_back(launch());
+    queue.wait();
+    const double wall_ns = std::chrono::duration<double, std::nano>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    const double device_ns = static_cast<double>(
+        events.back()
+            .get_profiling_info<sycl::info::event_profiling::command_end>() -
+        events.front()
+            .get_profiling_info<sycl::info::event_profiling::command_start>());
+
+    // The device profiling time excludes submission of the first launch, so it
+    // may be somewhat shorter than wall-clock time, but a wrong timestamp unit
+    // (e.g. device ticks instead of nanoseconds) shows up as a large factor.
+    BOOST_CHECK_LE(device_ns, wall_ns + 1e6);
+    BOOST_CHECK_GE(device_ns * 2, wall_ns);
+    sycl::free(data, queue);
+  }
+}
+
+// Profiled operations whose events are dropped immediately must not release
+// backend profiling resources while the device is still using them.
+BOOST_AUTO_TEST_CASE(queue_profiling_dropped_events) {
+  if (default_device_supports_profiling()) {
+    sycl::queue queue{
+        sycl::property_list{sycl::property::queue::in_order{},
+                            sycl::property::queue::enable_profiling{}}};
+    constexpr size_t n = 1 << 16;
+    int *data = sycl::malloc_device<int>(n, queue);
+    queue.memset(data, 0, n * sizeof(int));
+    for (int i = 0; i < 500; ++i)
+      queue.parallel_for(sycl::range<1>{n},
+                         [=](sycl::id<1> idx) { data[idx] += 1; });
+    queue.wait();
+
+    int result = 0;
+    queue.memcpy(&result, data + n - 1, sizeof(int)).wait();
+    BOOST_CHECK_EQUAL(result, 500);
+    sycl::free(data, queue);
+  }
+}
 
 BOOST_AUTO_TEST_SUITE_END() // NOTE: Make sure not to add anything below this line

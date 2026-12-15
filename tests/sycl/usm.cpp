@@ -9,6 +9,7 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include <algorithm>
 #include <exception>
 #include <vector>
 
@@ -507,6 +508,9 @@ BOOST_AUTO_TEST_CASE(memset) {
 
   q.memset(mem, 0, test_size);
   q.memset(mem + 1, 12, test_size - 2);
+  // memsets with size==0 shouldn't do anything
+  q.memset(mem, 42, 0);
+
   std::vector<unsigned char> host_mem(test_size);
   q.memcpy(host_mem.data(), mem, test_size);
 
@@ -521,6 +525,163 @@ BOOST_AUTO_TEST_CASE(memset) {
 
   sycl::free(mem, q);
 }
+
+BOOST_AUTO_TEST_CASE(memset_device_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t test_size = 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+  for (std::size_t i = 0; i < test_size; ++i)
+    initial_data[i] = static_cast<unsigned char>(0x40 + i);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } test_cases[] = {{4, 1, 0x5a},
+                    {4, 2, 0xa5},
+                    {4, 3, 0x12a5},
+                    {4, 12, 0x12a5},
+                    {8, 7, -2},
+                    {8, 12, -2},
+                    {1, 4, 0x5a},
+                    {2, 8, 0x12a5},
+                    {3, 5, -2},
+                    {4, 0, 0xa5},
+                    {3, 0, 0x5a}};
+
+  auto check_range = [&](std::size_t offset, std::size_t num_bytes, int value) {
+    BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                 << ", value=" << value) {
+      q.memcpy(mem, initial_data.data(), test_size);
+      q.memset(mem + offset, value, num_bytes);
+      q.memcpy(host_mem.data(), mem, test_size);
+      q.wait_and_throw();
+
+      for (std::size_t i = 0; i < test_size; ++i) {
+        const unsigned char expected =
+            i >= offset && i < offset + num_bytes
+                ? static_cast<unsigned char>(value)
+                : initial_data[i];
+        BOOST_TEST_CONTEXT("byte=" << i) {
+          BOOST_TEST(host_mem[i] == expected);
+        }
+      }
+    }
+  };
+
+  for (const auto &test : test_cases)
+    check_range(test.offset, test.num_bytes, test.value);
+
+  // Include zero length, ranges shorter than the alignment prefix, and ranges
+  // crossing a word boundary without containing an aligned word.
+  for (std::size_t offset = 4; offset < 8; ++offset)
+    for (std::size_t num_bytes = 0; num_bytes <= 8; ++num_bytes)
+      check_range(offset, num_bytes, 0x5a);
+
+  sycl::free(mem, q);
+}
+
+static void check_memset_result(const std::vector<unsigned char> &actual,
+                                const std::vector<unsigned char> &expected) {
+  BOOST_REQUIRE_EQUAL(actual.size(), expected.size());
+  const auto [got, want] =
+      std::mismatch(actual.begin(), actual.end(), expected.begin());
+  if (got != actual.end()) {
+    BOOST_ERROR("byte=" << (got - actual.begin())
+                        << ", expected=" << static_cast<unsigned>(*want)
+                        << ", got=" << static_cast<unsigned>(*got));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_large_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+
+  for (std::size_t offset = 4; offset < 8; ++offset) {
+    for (std::size_t remainder = 0; remainder < 4; ++remainder) {
+      const std::size_t num_bytes = large_size + remainder;
+      for (int value : {0x5a, 0x12a5, -2}) {
+        BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                     << ", value=" << value) {
+          expected = initial_data;
+          std::fill_n(expected.begin() + offset, num_bytes,
+                      static_cast<unsigned char>(value));
+
+          q.memcpy(mem, initial_data.data(), test_size);
+          q.memset(mem + offset, value, num_bytes);
+          q.memcpy(host_mem.data(), mem, test_size);
+          q.wait_and_throw();
+
+          check_memset_result(host_mem, expected);
+        }
+      }
+    }
+  }
+
+  sycl::free(mem, q);
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
+  sycl::queue q;
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected = initial_data;
+  std::vector<unsigned char> host_mem(test_size);
+  auto dependency = q.memcpy(mem, initial_data.data(), test_size);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } operations[] = {{4, 24, 0x12a5},
+                    {5, 11, 0x3c},
+                    {7, 8, -2},
+                    {12, 7, 0x6b},
+                    {33, large_size + 2, 0x12a5},
+                    {34, large_size - 4, -2},
+                    {35, large_size - 10, 0x6b}};
+
+  // Overlap fills without host waits; every pattern survives in the final data.
+  // The large ranges retain bytes from each operation's prefix, middle and suffix.
+  for (const auto &op : operations) {
+    dependency = q.memset(mem + op.offset, op.value, op.num_bytes, dependency);
+    std::fill_n(expected.begin() + op.offset, op.num_bytes,
+                static_cast<unsigned char>(op.value));
+  }
+  q.memcpy(host_mem.data(), mem, test_size, dependency).wait_and_throw();
+
+  check_memset_result(host_mem, expected);
+
+  sycl::free(mem, q);
+}
+
 BOOST_AUTO_TEST_CASE(prefetch) {
   sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
   if (!q.get_device().has(sycl::aspect::usm_shared_allocations))
@@ -1388,6 +1549,106 @@ BOOST_AUTO_TEST_CASE(usm_shared_ptr_gpu_delta_constant) {
 
   for (int k = 0; k < K; ++k) sycl::free(a[k], q);
   sycl::free(gpu_addrs, q);
+}
+
+// Tests memory ordering between dispatches with many arguments
+BOOST_AUTO_TEST_CASE(usm_chained_dispatch_many_args_ordering) {
+  sycl::queue q{sycl::property::queue::in_order{}};
+
+  if (!q.get_device().has(sycl::aspect::usm_shared_allocations)) {
+    return;
+  }
+
+  static constexpr std::size_t N = 1 << 20;
+  static constexpr int Iterations = 8;
+  static constexpr int K = 8;
+
+  int* a[K];
+  for (int k = 0; k < K; ++k)
+    a[k] = sycl::malloc_shared<int>(N, q);
+
+  int *p0=a[0], *p1=a[1], *p2=a[2], *p3=a[3],
+      *p4=a[4], *p5=a[5], *p6=a[6], *p7=a[7];
+
+  for (int it = 0; it < Iterations; ++it) {
+    q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+      std::size_t i = idx[0];
+      int v = it * 7;
+      p0[i] = v;     p1[i] = v + 1; p2[i] = v + 2; p3[i] = v + 3;
+      p4[i] = v + 4; p5[i] = v + 5; p6[i] = v + 6;
+    });
+    q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+      std::size_t i = idx[0];
+      p7[i] = p0[i] + p1[i] + p2[i] + p3[i] + p4[i] + p5[i] + p6[i];
+    });
+  }
+  q.wait();
+
+  const int expected = 7 * ((Iterations - 1) * 7) + 21;
+  bool ok = true;
+  for (std::size_t i = 0; i < N; ++i) {
+    if (a[7][i] != expected) {
+      BOOST_TEST_MESSAGE("mismatch at i=" << i << " expected=" << expected
+                                          << " got=" << a[7][i]);
+      ok = false;
+      break;
+    }
+  }
+  BOOST_CHECK(ok);
+
+  for (int k = 0; k < K; ++k)
+    sycl::free(a[k], q);
+}
+
+// Same, but with memory indirection
+BOOST_AUTO_TEST_CASE(shared_indirect_chained_ordering) {
+  sycl::queue q{sycl::property::queue::in_order{}};
+
+  if (!q.get_device().has(sycl::aspect::usm_shared_allocations)) {
+    return;
+  }
+
+  static constexpr std::size_t N = 1 << 20;
+  static constexpr int Iterations = 64;
+
+  int** producer_table = sycl::malloc_shared<int*>(2, q);
+  int** consumer_table = sycl::malloc_shared<int*>(2, q);
+  int* a = sycl::malloc_shared<int>(N, q);
+  int* b = sycl::malloc_shared<int>(N, q);
+  producer_table[0] = a;
+  producer_table[1] = b;
+  consumer_table[0] = a;
+  consumer_table[1] = b;
+  for (std::size_t i = 0; i < N; ++i) {
+    a[i] = 0;
+    b[i] = 0;
+  }
+
+  for (int it = 0; it < Iterations; ++it) {
+    q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+      producer_table[0][idx[0]] = producer_table[1][idx[0]] + 1;
+    });
+    q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+      consumer_table[1][idx[0]] = consumer_table[0][idx[0]];
+    });
+  }
+  q.wait();
+
+  bool ok = true;
+  for (std::size_t i = 0; i < N; ++i) {
+    if (b[i] != Iterations) {
+      BOOST_TEST_MESSAGE("mismatch at i=" << i << " expected=" << Iterations
+                                          << " got=" << b[i]);
+      ok = false;
+      break;
+    }
+  }
+  BOOST_CHECK(ok);
+
+  sycl::free(producer_table, q);
+  sycl::free(consumer_table, q);
+  sycl::free(a, q);
+  sycl::free(b, q);
 }
 
 BOOST_AUTO_TEST_SUITE_END() // NOTE: Make sure not to add anything below this

@@ -18,6 +18,7 @@
 #include "hipSYCL/compiler/llvm-to-backend/clspv/AddrSpaceCastRemovalPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/ConstantAddrSpacePass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
+#include "hipSYCL/compiler/llvm-to-backend/clspv/LegalizeIntWidthsPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/MemsetLoweringPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/RemoveUnusedIntrinsicsPass.hpp"
 #include "hipSYCL/compiler/sscp/IRConstantReplacer.hpp"
@@ -40,6 +41,7 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -200,6 +202,12 @@ bool LLVMToCLSPVTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
     }
   }
 
+  // Must run before the calling convention loop below: the replacement
+  // builtins are defined as spir_func, so the new declarations and calls
+  // need the same calling convention.
+  replaceLLVMModfWithAcppBuiltins(M);
+  replaceFRemWithAcppBuiltins(M);
+
   for (auto &F : M) {
     if (F.getCallingConv() != llvm::CallingConv::SPIR_KERNEL) {
       // All functions must be marked as spir_func
@@ -230,26 +238,6 @@ bool LLVMToCLSPVTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
 
   // kernel debugging as future work
   llvm::StripDebugInfo(M);
-
-  // Change the behavior of the 'wchar_size' metadata node from 'error'
-  // to 'override'. This is due to discrepancy on Windows where we set
-  // this to '2' but clspv links in libclc builtins with metadata set
-  // to '4'.
-  llvm::NamedMDNode *ModFlags = M.getOrInsertModuleFlagsMetadata();
-  for (unsigned i = 0; i < ModFlags->getNumOperands(); ++i) {
-    llvm::MDNode *Flag = ModFlags->getOperand(i);
-    if (llvm::cast<llvm::MDString>(Flag->getOperand(1))->getString() ==
-        "wchar_size") {
-      auto &Context = M.getContext();
-      llvm::Type *Int32Ty = llvm::Type::getInt32Ty(Context);
-      llvm::Metadata *Ops[3] = {
-          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
-              Int32Ty, llvm::Module::ModFlagBehavior::Override)),
-          llvm::MDString::get(Context, "wchar_size"), Flag->getOperand(2)};
-      ModFlags->setOperand(i, llvm::MDNode::get(Context, Ops));
-      break;
-    }
-  }
 
   return true;
 }
@@ -299,7 +287,7 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
     InputStream.flush();
   }
 
-  std::string CLSPV = HIPSYCL_CLSPV_PATH;
+  std::string CLSPV = ACPP_CLSPV_PATH;
 
   llvm::SmallVector<std::string> Args{"-x=ir",
                                       "--physical-storage-buffers",
@@ -415,13 +403,15 @@ bool LLVMToCLSPVTranslator::optimizeFlavoredIR(llvm::Module &M,
   // Transformation passes to make the LLVM-IR consumable by clspv
   llvm::ModulePassManager MPM;
   MPM.addPass(
+      llvm::createModuleToFunctionPassAdaptor(llvm::InferAddressSpacesPass(0)));
+  MPM.addPass(
       llvm::createModuleToFunctionPassAdaptor(RemoveUnusedIntrinsicsPass()));
   MPM.addPass(llvm::createModuleToFunctionPassAdaptor(MemsetLoweringPass()));
-  MPM.addPass(
-      llvm::createModuleToFunctionPassAdaptor(FoldChainedGEPsPass()));
+  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(FoldChainedGEPsPass()));
   MPM.addPass(
       llvm::createModuleToFunctionPassAdaptor(AddrSpaceCastRemovalPass()));
   MPM.addPass(ConstantAddrSpacePass());
+  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(LegalizeIntWidthsPass()));
   MPM.run(M, *PH.ModuleAnalysisManager);
 
   return Result;
@@ -462,7 +452,7 @@ void LLVMToCLSPVTranslator::removeKernelProperties(llvm::Function *F) {
   F->clearMetadata();
 }
 
-std::unique_ptr<LLVMToBackendTranslator>
+ACPP_DEFAULT_VISIBILITY std::unique_ptr<LLVMToBackendTranslator>
 createLLVMToCLSPVTranslator(const std::vector<std::string> &KernelNames) {
   return std::make_unique<LLVMToCLSPVTranslator>(KernelNames);
 }

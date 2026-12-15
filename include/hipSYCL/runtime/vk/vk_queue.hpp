@@ -17,8 +17,10 @@
 #include "hipSYCL/runtime/code_object_invoker.hpp"
 #include "hipSYCL/runtime/generic/async_worker.hpp"
 #include "hipSYCL/runtime/vk/vk_code_object.hpp"
+#include "hipSYCL/runtime/vk/vk_native_objects.hpp"
 #include "hipSYCL/runtime/vk/vk_profiling.hpp"
 #include <mutex>
+#include <optional>
 #include <vulkan/vulkan_raii.hpp>
 
 namespace hipsycl {
@@ -26,11 +28,32 @@ namespace rt {
 
 class vk_hardware_manager;
 class vk_hardware_context;
-class vk_alloc_info;
+struct vk_alloc_info;
+
+struct vk_staging_allocation {
+  vk_alloc_info *src;
+  vk_alloc_info *dst;
+};
+
+// Maps command signal value to any temporary memory allocations
+// that need freed asynchronously when it completes
+struct vk_staging_allocation_map {
+public:
+  auto insert(uint64_t key, vk_staging_allocation &val);
+
+  vk_staging_allocation get(uint64_t wait_value);
+
+  void erase(uint64_t wait_value);
+
+private:
+  std::unordered_map<uint64_t, vk_staging_allocation> _alloc_map;
+  mutable std::mutex _mutex;
+};
 
 class vk_queue : public inorder_queue {
 public:
   vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index);
+  ~vk_queue();
 
   std::shared_ptr<dag_node_event> insert_event() override;
   std::shared_ptr<dag_node_event> create_queue_completion_event() override;
@@ -64,16 +87,25 @@ public:
 
 private:
   // Helper functions
-  vk::CommandBuffer begin_command_buffer(vk::CommandBufferUsageFlagBits);
+  vk::CommandBuffer begin_command_buffer();
   void end_command_buffer(vk::CommandBuffer &cmd_buf);
   vk::CommandBuffer get_command_buffer();
+  void retire_finished_cmd_bufs();
 
   void submit_command_buffer(vk::CommandBuffer &cmd_buf);
 
-  std::pair<vk_alloc_info *, bool>
-  find_or_create_allocation(vk::DeviceAddress ptr, unsigned size);
+  vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
+                                           std::size_t size);
 
   void profile_if_enabled(operation &op, const dag_node_ptr &node);
+
+  vk_staging_allocation setup_staging_buffers(vk_alloc_info *src_alloc_info,
+                                              vk_alloc_info *dst_alloc_info,
+                                              std::size_t size,
+                                              vk::DeviceAddress src_ptr);
+
+  void cleanup_staging_buffers(vk_staging_allocation temp_allocs, std::size_t size,
+                               vk::DeviceAddress dst_ptr);
 
   // Members for tracking backend device
   vk_hardware_manager *_hw_manager;
@@ -86,29 +118,16 @@ private:
   std::unique_ptr<vk::raii::CommandPool> _cmd_pool;
   vk::raii::CommandBuffers _cmd_bufs; // Owns the RAII lifetime
   std::vector<vk::CommandBuffer> _available_cmd_bufs;
-  std::map<uint64_t, vk::CommandBuffer> _executing_cmd_bufs; // ordered map
+  struct vk_executing_cmd_buf {
+    vk::CommandBuffer cmd_buf;
+    // Keeps the query pools referenced by the command-buffer alive until
+    // it has completed execution
+    std::optional<vk_async_profiling> profiling;
+  };
+  std::map<uint64_t, vk_executing_cmd_buf> _executing_cmd_bufs; // ordered map
 
-  // Maps command signal value to any temporary memory allocations
-  // that need freed asynchronously when it completes
-  struct protected_map {
-  public:
-    using ValueType = std::pair<vk_alloc_info *, vk_alloc_info *>;
-    auto insert(uint64_t key, ValueType &val) {
-      std::lock_guard<std::mutex> lock{_mutex};
-      return _alloc_map.insert({key, val});
-    }
-
-    ValueType get(uint64_t wait_value) {
-      std::lock_guard<std::mutex> lock{_mutex};
-      return _alloc_map[wait_value];
-    }
-
-    void erase(uint64_t wait_value) { _alloc_map.erase(wait_value); }
-
-  private:
-    std::unordered_map<uint64_t, ValueType> _alloc_map;
-    mutable std::mutex _mutex;
-  } _temp_allocs;
+  // Members for owned member objects for staging buffers
+  vk_staging_allocation_map _staging_allocs;
 
   // Members for profiling
   std::optional<vk_async_profiling> _profiling;
@@ -117,8 +136,9 @@ private:
   // Members for command synchronization
   uint64_t _timeline_value = 0;
   vk::raii::Semaphore _semaphore;
-  // Events that come from other queues from the same backend
-  std::vector<std::shared_ptr<dag_node_event>> _wait_deps;
+  // Timeline values of other queues, or of semaphores imported from the
+  // application, that the next submission has to wait on
+  std::vector<sycl::ext::acpp::vk_event_native_handle> _wait_deps;
   worker_thread _host_worker;
   mutable std::mutex _mutex;
 

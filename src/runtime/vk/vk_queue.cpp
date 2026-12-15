@@ -14,9 +14,14 @@
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_event.hpp"
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <exception>
+#include <memory>
 
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
-#include "hipSYCL/compiler/llvm-to-backend/clspv/LLVMToCLSPV.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/LLVMToCLSPVFactory.hpp"
 #include "hipSYCL/glue/llvm-sscp/jit.hpp"
 #include "hipSYCL/runtime/adaptivity_engine.hpp"
@@ -24,6 +29,30 @@
 
 namespace hipsycl {
 namespace rt {
+
+auto vk_staging_allocation_map::insert(uint64_t key,
+                                       vk_staging_allocation &val) {
+  std::lock_guard<std::mutex> lock{_mutex};
+  return _alloc_map.insert({key, val});
+}
+
+vk_staging_allocation vk_staging_allocation_map::get(uint64_t wait_value) {
+  std::lock_guard<std::mutex> lock{_mutex};
+  return _alloc_map[wait_value];
+}
+
+void vk_staging_allocation_map::erase(uint64_t wait_value) {
+  std::lock_guard<std::mutex> lock{_mutex};
+  assert(_alloc_map.count(wait_value));
+  vk_staging_allocation &val = _alloc_map[wait_value];
+  if (val.src) {
+    delete val.src;
+  }
+  if (val.dst) {
+    delete val.dst;
+  }
+  _alloc_map.erase(wait_value);
+}
 
 vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
     : _hw_manager{hw_manager}, _device_index{device_index}, _cmd_bufs(nullptr),
@@ -60,6 +89,13 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
       device.createSemaphore(semaphore_info.get<vk::SemaphoreCreateInfo>());
 }
 
+vk_queue::~vk_queue() {
+  // Command-buffers and the query pools they reference must not be
+  // destroyed while still executing
+  wait();
+  _executing_cmd_bufs.clear();
+}
+
 std::shared_ptr<dag_node_event> vk_queue::create_queue_completion_event() {
   return std::make_shared<queue_completion_event<vk::Semaphore, vk_node_event>>(
       this);
@@ -71,20 +107,16 @@ std::shared_ptr<dag_node_event> vk_queue::insert_event() {
   return std::make_shared<vk_node_event>(this, _timeline_value);
 }
 
-// Queue keeps a list of device pointers of allocations, but allocator keeps
-// the actual allocations, then queue uses dev pointer to free alloc
-std::pair<vk_alloc_info *, bool>
-vk_queue::find_or_create_allocation(vk::DeviceAddress ptr, unsigned size) {
+vk_alloc_info *vk_queue::find_or_create_allocation(vk::DeviceAddress ptr,
+                                                   std::size_t size) {
+  // Check if pointer is from an existing user allocation
   vk_allocator *allocator = _dev_ctx->get_allocator();
-  vk_alloc_info *alloc_info = allocator->find_alloc_info(ptr);
-  if (alloc_info) {
-    return std::make_pair(alloc_info, false);
+  if (vk_alloc_info *alloc_info = allocator->find_user_alloc(ptr)) {
+    return alloc_info;
   }
 
-  auto dev_ptr = allocator->raw_allocate(0 /* ignore alignment*/, size);
-  alloc_info =
-      allocator->find_alloc_info(reinterpret_cast<vk::DeviceAddress>(dev_ptr));
-  return std::make_pair(alloc_info, true);
+  // If not it is a host pointer and we need to create a staging buffer
+  return allocator->staging_allocate(size);
 }
 
 void vk_queue::profile_if_enabled(operation &op, const dag_node_ptr &node) {
@@ -101,20 +133,51 @@ void vk_queue::profile_if_enabled(operation &op, const dag_node_ptr &node) {
                 _dev_ctx->get_device(), _dev_has_khr_calibrated_timestamps));
   }
 
+  // Requesting these timestamps is only valid if the user checked
+  // device.has(aspect::queue_profiling) beforehand, but nothing enforces
+  // this, so guard against it here.
+  const bool supports_async_timestamps =
+      _dev_ctx->has(device_support_aspect::execution_timestamps);
+  if (!supports_async_timestamps &&
+      (hints.has_hint<rt::hints::request_instrumentation_start_timestamp>() ||
+       hints.has_hint<rt::hints::request_instrumentation_finish_timestamp>())) {
+    HIPSYCL_DEBUG_WARNING
+        << "vk_queue: Ignoring request for execution start/finish "
+           "timestamps; device does not support execution timestamps "
+           "(sycl::aspect::queue_profiling)"
+        << std::endl;
+  }
+
+  const bool needs_start_timestamp =
+      supports_async_timestamps &&
+      hints.has_hint<rt::hints::request_instrumentation_start_timestamp>();
+  const bool needs_finish_timestamp =
+      supports_async_timestamps &&
+      hints.has_hint<rt::hints::request_instrumentation_finish_timestamp>();
+  // Snapshot the current host and device timestamps once per operation,
+  // shared by its start and finish timestamps
+  calibrated_timestamps ref_timestamps{};
+  if (needs_start_timestamp || needs_finish_timestamp) {
+    ref_timestamps = vk_get_calibrated_timestamps(
+        _dev_ctx->get_device(), _dev_has_khr_calibrated_timestamps);
+  }
+
   vk_async_profiling async_prof;
-  if (hints.has_hint<rt::hints::request_instrumentation_start_timestamp>()) {
+  if (needs_start_timestamp) {
     async_prof.start_time = std::make_shared<vk_execution_start_timestamp>(
-        _dev_ctx->get_device(), *_semaphore,
-        _dev_has_khr_calibrated_timestamps);
+        _dev_ctx->get_device(), *_semaphore, _dev_has_khr_calibrated_timestamps,
+        ref_timestamps, _dev_ctx->get_timestamp_period(),
+        _dev_ctx->get_timestamp_valid_bits());
     op.get_instrumentations()
         .add_instrumentation<instrumentations::execution_start_timestamp>(
             async_prof.start_time);
   }
 
-  if (hints.has_hint<rt::hints::request_instrumentation_finish_timestamp>()) {
+  if (needs_finish_timestamp) {
     async_prof.finish_time = std::make_shared<vk_execution_finish_timestamp>(
-        _dev_ctx->get_device(), *_semaphore,
-        _dev_has_khr_calibrated_timestamps);
+        _dev_ctx->get_device(), *_semaphore, _dev_has_khr_calibrated_timestamps,
+        ref_timestamps, _dev_ctx->get_timestamp_period(),
+        _dev_ctx->get_timestamp_valid_bits());
     op.get_instrumentations()
         .add_instrumentation<instrumentations::execution_finish_timestamp>(
             async_prof.finish_time);
@@ -127,6 +190,143 @@ void vk_queue::profile_if_enabled(operation &op, const dag_node_ptr &node) {
     _profiling = std::move(async_prof);
   } else {
     _profiling.reset();
+  }
+}
+
+vk_staging_allocation
+vk_queue::setup_staging_buffers(vk_alloc_info *src_alloc_info,
+                                vk_alloc_info *dst_alloc_info, std::size_t size,
+                                vk::DeviceAddress src_ptr) {
+  vk_staging_allocation temp_allocs{nullptr, nullptr};
+
+  if (src_alloc_info->_type == vk_alloc_type::STAGING) {
+    // We need to async copy host data into the new src buffer.
+    const uint64_t wait_value = _timeline_value;
+    const uint64_t signal_value = ++_timeline_value;
+
+    _host_worker(
+        [=]() mutable {
+          vk::Semaphore semaphore = *_semaphore;
+
+          HIPSYCL_DEBUG_INFO
+              << "vk_queue: staging allocation source copy async thread WAIT "
+              << "semaphore " << semaphore << " wait value " << wait_value
+              << std::endl;
+          vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
+          vk::Result wait_ret_code;
+          do {
+            wait_ret_code =
+                _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
+          } while (vk::Result::eTimeout == wait_ret_code);
+
+          if (wait_ret_code != vk::Result::eSuccess) {
+            std::string err_msg(
+                "Semaphore wait failed with unexpected return code ");
+            err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
+            print_error(__acpp_here(), error_info{err_msg});
+          }
+
+          if (_profiling && _profiling->start_time) {
+            // Since we're dong work before command buffer starts executing,
+            // use an earlier host timestamp
+            _profiling->start_time->take_host_timestamp();
+          }
+
+          void *vptr = src_alloc_info->_dev_mem.mapMemory(0, size);
+          std::memcpy(vptr, reinterpret_cast<void *>(src_ptr), size);
+          src_alloc_info->_dev_mem.unmapMemory();
+
+          vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
+          _dev_ctx->get_device().signalSemaphore(signal_info);
+
+          HIPSYCL_DEBUG_INFO
+              << "vk_queue: staging allocation source copy async thread SIGNAL "
+              << "semaphore " << semaphore << " signal value " << signal_value
+              << std::endl;
+        });
+  }
+
+  // Track temporary buffers created in map
+  if (src_alloc_info->_type == vk_alloc_type::STAGING) {
+    temp_allocs.src = src_alloc_info;
+  }
+
+  if (dst_alloc_info->_type == vk_alloc_type::STAGING) {
+    temp_allocs.dst = dst_alloc_info;
+  }
+
+  if (temp_allocs.src || temp_allocs.dst) {
+    const uint64_t signal_value = _timeline_value + 1;
+    _staging_allocs.insert(signal_value, temp_allocs);
+  }
+
+  return temp_allocs;
+}
+
+void vk_queue::cleanup_staging_buffers(vk_staging_allocation temp_allocs,
+                                       std::size_t size,
+                                       vk::DeviceAddress dst_ptr) {
+  // Cleanup to be wrapped in async call, this is effectively an extra command
+  // that follows a memcpy if we had to create a temporary allocation to
+  // do the memcopy. It is required to free the allocations and copy back
+  // the data in a temporary destination buffer to user pointer.
+  if (temp_allocs.src || temp_allocs.dst) {
+    const uint64_t wait_value = _timeline_value;
+    const uint64_t signal_value = ++_timeline_value;
+
+    if (_profiling && _profiling->finish_time) {
+      // Since we need to do work after the command-buffer finishes executing
+      // override semaphore value to wait on
+      _profiling->finish_time->set_semaphore_wait_val(signal_value);
+    }
+
+    _host_worker(
+        [=, profiling = _profiling]() mutable {
+          vk::Semaphore semaphore = *_semaphore;
+          HIPSYCL_DEBUG_INFO
+              << "vk_queue: temp allocation deallocate async thread WAIT "
+              << "semaphore " << semaphore << " wait value " << wait_value
+              << std::endl;
+          vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
+
+          vk::Result wait_ret_code;
+          do {
+            wait_ret_code =
+                _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
+          } while (vk::Result::eTimeout == wait_ret_code);
+
+          if (wait_ret_code != vk::Result::eSuccess) {
+            std::string err_msg(
+                "Semaphore wait failed with unexpected return code ");
+            err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
+            print_error(__acpp_here(), error_info{err_msg});
+          }
+
+          auto [_, temp_dst_alloc] = _staging_allocs.get(wait_value);
+
+          if (temp_dst_alloc != nullptr &&
+              temp_dst_alloc->_type == vk_alloc_type::STAGING) {
+            void *vptr = temp_dst_alloc->_dev_mem.mapMemory(0, size);
+            std::memcpy(reinterpret_cast<void *>(dst_ptr), vptr, size);
+            temp_dst_alloc->_dev_mem.unmapMemory();
+          }
+
+          _staging_allocs.erase(wait_value);
+
+          if (profiling && profiling->finish_time) {
+            // Since we're doing work after the command buffer finishes executing,
+            // use a later host timestamp.
+            profiling->finish_time->take_host_timestamp();
+          }
+
+          vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
+          _dev_ctx->get_device().signalSemaphore(signal_info);
+
+          HIPSYCL_DEBUG_INFO
+              << "vk_queue: staging allocation deallocate async thread SIGNAL "
+              << "semaphore " << semaphore << " signal value " << signal_value
+              << std::endl;
+        });
   }
 }
 
@@ -161,83 +361,26 @@ result vk_queue::submit_memcpy(memcpy_operation &op, const dag_node_ptr &node) {
 
   profile_if_enabled(op, node);
 
-  auto dst_alloc = find_or_create_allocation(dst_ptr, size);
-  auto src_alloc = find_or_create_allocation(src_ptr, size);
-  std::pair<vk_alloc_info *, vk_alloc_info *> temp_allocs{nullptr, nullptr};
+  auto dst_alloc_info = find_or_create_allocation(dst_ptr, size);
+  auto src_alloc_info = find_or_create_allocation(src_ptr, size);
 
-  // We need to copy host data into the new src buffer.
-  if (src_alloc.second) {
-    const uint64_t wait_value = _timeline_value;
-    const uint64_t signal_value = ++_timeline_value;
-
-    vk_alloc_info *src_alloc_info = src_alloc.first;
-    _host_worker(
-        [=]() mutable {
-          vk::Semaphore semaphore = *_semaphore;
-
-          HIPSYCL_DEBUG_INFO
-              << "vk_queue: temp allocation source copy async thread WAIT "
-              << "semaphore " << semaphore << " wait value " << wait_value
-              << std::endl;
-          vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
-          vk::Result wait_ret_code;
-          do {
-            wait_ret_code =
-                _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
-          } while (vk::Result::eTimeout == wait_ret_code);
-
-          if (wait_ret_code != vk::Result::eSuccess) {
-            std::string err_msg(
-                "Semaphore wait failed with unexpected return code ");
-            err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
-            print_error(__acpp_here(), error_info{err_msg});
-          }
-
-          if (_profiling && _profiling->start_time) {
-            // Since we're dong work before command buffer starts executing,
-            // use an earlier host timestamp
-            _profiling->start_time->take_host_timestamp();
-          }
-
-          void *vptr = src_alloc_info->_dev_mem.mapMemory(0, size);
-          std::memcpy(vptr, reinterpret_cast<void *>(src_ptr), size);
-          src_alloc_info->_dev_mem.unmapMemory();
-
-          vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
-          _dev_ctx->get_device().signalSemaphore(signal_info);
-
-          HIPSYCL_DEBUG_INFO
-              << "vk_queue: temp allocation source copy async thread SIGNAL "
-              << "semaphore " << semaphore << " signal value " << signal_value
-              << std::endl;
-        });
-
-    temp_allocs.first = src_alloc_info;
-  }
-
-  if (dst_alloc.second) {
-    temp_allocs.second = dst_alloc.first;
-  }
-
-  // Track temporary buffer created in map
-  if (temp_allocs.first || temp_allocs.second) {
-    const uint64_t signal_value = _timeline_value + 1;
-    _temp_allocs.insert(signal_value, temp_allocs);
-  }
+  auto temp_allocs =
+      setup_staging_buffers(src_alloc_info, dst_alloc_info, size, src_ptr);
 
   // Append a copy-buffer command for every strided copy.
-  vk::CommandBuffer cmd_buf =
-      begin_command_buffer(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+  vk::CommandBuffer cmd_buf = begin_command_buffer();
   std::vector<vk::BufferCopy> copy_regions;
   if (dimension == 1) {
     size_t x_src_offset = src_offset[0];
-    if (x_src_offset == 0 && !src_alloc.second) {
-      x_src_offset = src_ptr - src_alloc.first->_base_ptr;
+    if (x_src_offset == 0 && (src_alloc_info->_type == vk_alloc_type::USER)) {
+      assert(src_alloc_info->_base_ptr.has_value());
+      x_src_offset = src_ptr - src_alloc_info->_base_ptr.value();
     }
 
     size_t x_dst_offset = dest_offset[0];
-    if (x_dst_offset == 0 && !dst_alloc.second) {
-      x_dst_offset = dst_ptr - dst_alloc.first->_base_ptr;
+    if (x_dst_offset == 0 && (dst_alloc_info->_type == vk_alloc_type::USER)) {
+      assert(dst_alloc_info->_base_ptr.has_value());
+      x_dst_offset = dst_ptr - dst_alloc_info->_base_ptr.value();
     }
     copy_regions.emplace_back(x_src_offset, x_dst_offset, size);
   } else {
@@ -281,84 +424,17 @@ result vk_queue::submit_memcpy(memcpy_operation &op, const dag_node_ptr &node) {
     }
   }
 
-  cmd_buf.copyBuffer(src_alloc.first->_buffer, dst_alloc.first->_buffer,
+  cmd_buf.copyBuffer(src_alloc_info->_buffer, dst_alloc_info->_buffer,
                      copy_regions);
   end_command_buffer(cmd_buf);
   submit_command_buffer(cmd_buf);
 
-  // Cleanup to be wrapped in async call, this is effectively an extra command
-  // that follows a memcpy if we had to create a temporary allocation to
-  // do the memcopy. It is required to free the allocations and copy back
-  // the data in a temporary destination buffer to user pointer.
-  if (temp_allocs.first || temp_allocs.second) {
-    const uint64_t wait_value = _timeline_value;
-    const uint64_t signal_value = ++_timeline_value;
-
-    if (_profiling && _profiling->finish_time) {
-      // Since we need to do work after the command-buffer finishes executing
-      // override semaphore value to wait on
-      _profiling->finish_time->set_semaphore_wait_val(signal_value);
-    }
-
-    _host_worker(
-        [=]() mutable {
-          vk::Semaphore semaphore = *_semaphore;
-          HIPSYCL_DEBUG_INFO
-              << "vk_queue: temp allocation deallocate async thread WAIT "
-              << "semaphore " << semaphore << " wait value " << wait_value
-              << std::endl;
-          vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
-
-          vk::Result wait_ret_code;
-          do {
-            wait_ret_code =
-                _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
-          } while (vk::Result::eTimeout == wait_ret_code);
-
-          if (wait_ret_code != vk::Result::eSuccess) {
-            std::string err_msg(
-                "Semaphore wait failed with unexpected return code ");
-            err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
-            print_error(__acpp_here(), error_info{err_msg});
-          }
-
-          auto temp_alloc_pair = _temp_allocs.get(wait_value);
-
-          // pair is <source operand, dest operand>,
-          vk_allocator *allocator = _dev_ctx->get_allocator();
-          if (auto dst_alloc = temp_alloc_pair.second; dst_alloc != nullptr) {
-            void *vptr = dst_alloc->_dev_mem.mapMemory(0, size);
-            std::memcpy(reinterpret_cast<void *>(dst_ptr), vptr, size);
-            dst_alloc->_dev_mem.unmapMemory();
-            allocator->raw_free(reinterpret_cast<void *>(dst_alloc->_base_ptr));
-          }
-
-          if (auto src_alloc = temp_alloc_pair.first; src_alloc != nullptr) {
-            allocator->raw_free(reinterpret_cast<void *>(src_alloc->_base_ptr));
-          }
-          _temp_allocs.erase(wait_value);
-
-          if (_profiling && _profiling->finish_time) {
-            // Since we're dong work after command buffer starts executing,
-            // use a later host timestamp
-            _profiling->finish_time->take_host_timestamp();
-          }
-
-          vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
-          _dev_ctx->get_device().signalSemaphore(signal_info);
-
-          HIPSYCL_DEBUG_INFO
-              << "vk_queue: temp allocation deallocate async thread SIGNAL "
-              << "semaphore " << semaphore << " signal value " << signal_value
-              << std::endl;
-        });
-  }
+  cleanup_staging_buffers(temp_allocs, size, dst_ptr);
 
   return make_success();
 }
 
-vk::CommandBuffer
-vk_queue::begin_command_buffer(vk::CommandBufferUsageFlagBits flags) {
+vk::CommandBuffer vk_queue::begin_command_buffer() {
   auto cmd_buf = get_command_buffer();
   cmd_buf.begin(vk::CommandBufferBeginInfo(
       vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
@@ -424,20 +500,7 @@ vk::CommandBuffer vk_queue::get_command_buffer() {
   HIPSYCL_DEBUG_INFO << "vk_queue: No free command-buffers, refreshing list"
                      << std::endl;
 
-  std::vector<uint64_t> finished;
-  for (auto &pair : _executing_cmd_bufs) {
-    auto &signal_val = pair.first;
-    auto &cmd_buf = pair.second;
-    if (_semaphore.getCounterValue() >= signal_val) {
-      finished.push_back(signal_val);
-      cmd_buf.reset({});
-      _available_cmd_bufs.push_back(cmd_buf);
-    }
-  }
-
-  for (auto &signal_val : finished) {
-    _executing_cmd_bufs.erase(signal_val);
-  }
+  retire_finished_cmd_bufs();
 
   // Check if any command-buffers now available
   if (!_available_cmd_bufs.empty()) {
@@ -453,7 +516,7 @@ vk::CommandBuffer vk_queue::get_command_buffer() {
   // will have soonest value to wait on.
   auto cmd = _executing_cmd_bufs.begin();
   auto wait_val = cmd->first;
-  auto cmd_buf = cmd->second;
+  auto cmd_buf = cmd->second.cmd_buf;
 
   HIPSYCL_DEBUG_INFO << "vk_queue: Still no free command-buffers, waiting on "
                      << wait_val
@@ -479,6 +542,20 @@ vk::CommandBuffer vk_queue::get_command_buffer() {
   return cmd_buf;
 }
 
+void vk_queue::retire_finished_cmd_bufs() {
+  // Cleanups objects for commands which have already completed.
+  //
+  // Ordered map, so all finished command-buffers are at the front. Erasing
+  // an entry also releases the profiling query pools it kept alive.
+  const uint64_t counter = _semaphore.getCounterValue();
+  auto it = _executing_cmd_bufs.begin();
+  while (it != _executing_cmd_bufs.end() && it->first <= counter) {
+    it->second.cmd_buf.reset({});
+    _available_cmd_bufs.push_back(it->second.cmd_buf);
+    it = _executing_cmd_bufs.erase(it);
+  }
+}
+
 void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   // Set new timeline semaphore values
   const uint64_t wait_value = _timeline_value;
@@ -501,17 +578,14 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
 
   std::vector<vk::Semaphore> semaphores{_semaphore};
   std::vector<uint64_t> wait_values{wait_value};
-  for (auto &evt : _wait_deps) {
-    auto vk_evt = static_cast<vk_node_event *>(evt.get());
-    const auto external_semaphore = vk_evt->get_event();
+  for (const sycl::ext::acpp::vk_event_native_handle &dep : _wait_deps) {
+    const vk::Semaphore external_semaphore{dep.semaphore};
     semaphores.push_back(external_semaphore);
-    const uint64_t external_signal_val = vk_evt->get_signal_val();
-    wait_values.push_back(external_signal_val);
+    wait_values.push_back(dep.value);
 
     HIPSYCL_DEBUG_INFO << "vk_queue: command-buffer submit extra wait "
                        << "on semaphore " << external_semaphore
-                       << " with signal val " << external_signal_val
-                       << std::endl;
+                       << " with signal val " << dep.value << std::endl;
   }
 
   const uint32_t num_wait_semaphores =
@@ -529,7 +603,9 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   _dev_ctx->get_queue().submit(submit_info_chain.get<vk::SubmitInfo>(),
                                nullptr);
   // Track the command-buffer and signal val as executing
-  _executing_cmd_bufs.insert({signal_value, cmd_buf});
+  _executing_cmd_bufs.insert(
+      {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
+  retire_finished_cmd_bufs();
 
   // Wipe event deps from other queues as we have now respected these
   _wait_deps.clear();
@@ -545,8 +621,7 @@ result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
 result vk_queue::submit_prefetch(prefetch_operation &op,
                                  const dag_node_ptr &node) {
   profile_if_enabled(op, node);
-  vk::CommandBuffer cmd_buf =
-      begin_command_buffer(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+  vk::CommandBuffer cmd_buf = begin_command_buffer();
   // Empty command buffer, ignore perf hint as no-op
   end_command_buffer(cmd_buf);
 
@@ -556,71 +631,94 @@ result vk_queue::submit_prefetch(prefetch_operation &op,
 }
 
 result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
-  // In order to deal with sizes not divisible by 4 we implement memset on host
-  // rather than using a command-buffer command.
-  int pattern = op.get_pattern();
-  size_t size = op.get_num_bytes();
-  auto ptr = reinterpret_cast<vk::DeviceAddress>(op.get_pointer());
-  auto ptr_alloc = find_or_create_allocation(ptr, size);
-  // assert we're only dealing with user created allocations
-  assert(!ptr_alloc.second);
+  const unsigned char pattern = op.get_pattern();
+  const size_t size = op.get_num_bytes();
+  const auto ptr = reinterpret_cast<vk::DeviceAddress>(op.get_pointer());
 
   profile_if_enabled(op, node);
 
-  // Need to snapshot these values now, as _timeline_value may changed
-  // by the time the async function is invoked.
-  const uint64_t wait_value = _timeline_value;
-  const uint64_t signal_value = ++_timeline_value;
-
-  if (_profiling) {
-    // Only let a user read the timestamps after the signal semaphore has fired
-    if (_profiling->start_time) {
-      _profiling->start_time->set_semaphore_wait_val(signal_value);
-    }
-    if (_profiling->finish_time) {
-      _profiling->finish_time->set_semaphore_wait_val(signal_value);
-    }
+  if (size == 0) {
+    // Preserve dependencies without issuing a zero-sized Vulkan fill or copy.
+    vk::CommandBuffer cmd_buf = begin_command_buffer();
+    end_command_buffer(cmd_buf);
+    submit_command_buffer(cmd_buf);
+    return make_success();
   }
 
-  _host_worker([=]() mutable {
-    vk::Semaphore semaphore = *_semaphore;
+  vk_allocator *allocator = _dev_ctx->get_allocator();
+  vk_alloc_info *ptr_alloc = allocator->find_user_alloc(ptr);
 
-    HIPSYCL_DEBUG_INFO << "vk_queue: memset async thread WAIT "
-                       << "semaphore " << semaphore << " wait value "
-                       << wait_value << std::endl;
-    vk::SemaphoreWaitInfo wait_info({}, 1, &semaphore, &wait_value);
-    vk::Result wait_ret_code;
-    do {
-      wait_ret_code =
-          _dev_ctx->get_device().waitSemaphores(wait_info, UINT64_MAX);
-    } while (vk::Result::eTimeout == wait_ret_code);
+  if (!ptr_alloc) {
+    return make_error(
+        __acpp_here(),
+        error_info{
+            "vk_queue: could not find allocation for ptr parameter to memset"});
+  }
+  assert(ptr_alloc->_base_ptr.has_value());
+  const auto offset = ptr - ptr_alloc->_base_ptr.value();
 
-    if (wait_ret_code != vk::Result::eSuccess) {
-      std::string err_msg("Semaphore wait failed with unexpected return code ");
-      err_msg += std::to_string(static_cast<VkResult>(wait_ret_code));
-      print_error(__acpp_here(), error_info{err_msg});
-    }
+  // fillBuffer repeats a 32-bit word; replicate the byte into all four bytes.
+  const uint32_t fill_pattern = static_cast<uint32_t>(pattern) * 0x01010101u;
+  if (size % 4 == 0 && offset % 4 == 0) {
+    HIPSYCL_DEBUG_INFO << "vk_queue: Attempting to submit fill command"
+                       << std::endl;
+    vk::CommandBuffer cmd_buf = begin_command_buffer();
+    cmd_buf.fillBuffer(ptr_alloc->_buffer, offset, size, fill_pattern);
+    end_command_buffer(cmd_buf);
+    submit_command_buffer(cmd_buf);
+    return make_success();
+  }
 
-    if (_profiling && _profiling->start_time) {
-      _profiling->start_time->take_host_timestamp();
-    }
+  // Use fillBuffer for the aligned middle and copyBuffer for the edges.
+  // Clamp the prefix for short ranges that end before the next aligned word.
+  const size_t prefix_size = std::min<size_t>(size, (4 - offset % 4) % 4);
+  const size_t aligned_size = (size - prefix_size) / 4 * 4;
+  const size_t suffix_size = size - prefix_size - aligned_size;
+  const size_t staging_size = prefix_size + suffix_size;
 
-    char *vptr = (char *)ptr_alloc.first->_dev_mem.mapMemory(0, size);
-    auto offset = ptr - ptr_alloc.first->_base_ptr;
-    std::memset(vptr + offset, pattern, size);
-    ptr_alloc.first->_dev_mem.unmapMemory();
+  // Only the edges need host-coherent staging memory (at most six bytes).
+  // The buffer is private to this submission, so we can fill it immediately.
+  std::unique_ptr<vk_alloc_info> staging_alloc;
+  try {
+    staging_alloc.reset(allocator->staging_allocate(staging_size));
+    void *vptr = staging_alloc->_dev_mem.mapMemory(0, staging_size);
+    std::memset(vptr, pattern, staging_size);
+    staging_alloc->_dev_mem.unmapMemory();
+  } catch (const std::exception &e) {
+    return make_error(
+        __acpp_here(),
+        error_info{
+            std::string{"vk_queue: could not prepare memset staging buffer: "} +
+                e.what(),
+            error_type::memory_allocation_error});
+  }
 
-    if (_profiling && _profiling->finish_time) {
-      _profiling->finish_time->take_host_timestamp();
-    }
+  vk::CommandBuffer cmd_buf = begin_command_buffer();
+  if (aligned_size > 0) {
+    cmd_buf.fillBuffer(ptr_alloc->_buffer, offset + prefix_size, aligned_size,
+                       fill_pattern);
+  }
 
-    vk::SemaphoreSignalInfo signal_info(semaphore, signal_value);
-    _dev_ctx->get_device().signalSemaphore(signal_info);
+  std::array<vk::BufferCopy, 2> copy_regions;
+  uint32_t num_copy_regions = 0;
+  if (prefix_size > 0) {
+    copy_regions[num_copy_regions++] = vk::BufferCopy{0, offset, prefix_size};
+  }
+  if (suffix_size > 0) {
+    copy_regions[num_copy_regions++] =
+        vk::BufferCopy{prefix_size, offset + prefix_size + aligned_size,
+                       suffix_size};
+  }
+  assert(num_copy_regions > 0);
+  cmd_buf.copyBuffer(staging_alloc->_buffer, ptr_alloc->_buffer,
+                     num_copy_regions, copy_regions.data());
+  end_command_buffer(cmd_buf);
 
-    HIPSYCL_DEBUG_INFO << "vk_queue: memset async thread SIGNAL "
-                       << "semaphore " << semaphore << " signal value "
-                       << signal_value << std::endl;
-  });
+  vk_staging_allocation temp_allocs{staging_alloc.get(), nullptr};
+  _staging_allocs.insert(_timeline_value + 1, temp_allocs);
+  staging_alloc.release();
+  submit_command_buffer(cmd_buf);
+  cleanup_staging_buffers(temp_allocs, staging_size, ptr);
 
   return make_success();
 }
@@ -649,7 +747,22 @@ result vk_queue::wait() {
 
 result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
   auto evt = node->get_event();
-  _wait_deps.push_back(evt);
+  // Events of other queues, and events imported from a timeline semaphore of
+  // the application, describe a timeline value the device can wait on. Other
+  // events, e.g. coarse grained ones, are waited for on the host instead.
+  auto *vk_evt = dynamic_cast<vk_native_event_provider *>(evt.get());
+  if (!vk_evt) {
+    return submit_external_wait_for(node);
+  }
+
+  const sycl::ext::acpp::vk_event_native_handle handle =
+      vk_evt->get_native_event_handle();
+  // A semaphore can only be waited on by queues of the device it belongs to
+  if (handle.device != static_cast<VkDevice>(*_dev_ctx->get_device())) {
+    return submit_external_wait_for(node);
+  }
+
+  _wait_deps.push_back(handle);
   return make_success();
 }
 
@@ -773,7 +886,7 @@ result vk_queue::submit_sscp_kernel_from_code_object(
 
     // Construct SPIR-V translator to compile the specified kernels
     std::unique_ptr<compiler::LLVMToBackendTranslator> translator =
-        std::move(compiler::createLLVMToCLSPVTranslator(kernel_names));
+        compiler::createLLVMToCLSPVTranslator(kernel_names);
 
     auto raw_translator = translator.get();
     raw_translator->setBuildOption(
@@ -845,8 +958,7 @@ result vk_queue::submit_sscp_kernel_from_code_object(
   vk_kernel_uniform_descriptors &kernel_descriptors =
       kernel->create_kernel_descriptors();
 
-  vk::CommandBuffer cmd_buf =
-      begin_command_buffer(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+  vk::CommandBuffer cmd_buf = begin_command_buffer();
 
   // command-buffer must be in the recording state before we set push constants
   pipeline->set_args(cmd_buf, kernel_descriptors, _arg_mapper);

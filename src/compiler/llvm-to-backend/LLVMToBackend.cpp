@@ -29,7 +29,11 @@
 #include <cstdint>
 
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/SimplifyCFGOptions.h>
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -54,6 +58,47 @@ namespace hipsycl {
 namespace compiler {
 
 namespace {
+
+// Mark every function that calls a convergent function, directly or through other functions, as
+// convergent. Not only the builtins but also the wrappers that contain them must be marked as
+// convergent.
+void markConvergentCallers(llvm::Module &M) {
+  llvm::SmallVector<llvm::Function *, 16> Worklist;
+  for (llvm::Function &F : M) {
+    bool CallsConvergent = false;
+    for (llvm::BasicBlock &BB : F)
+      for (llvm::Instruction &I : BB)
+        if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I))
+          CallsConvergent |= CB->isConvergent();
+    if (CallsConvergent)
+      F.setConvergent();
+    if (F.isConvergent())
+      Worklist.push_back(&F);
+  }
+  while (!Worklist.empty()) {
+    llvm::Function *F = Worklist.pop_back_val();
+    for (llvm::User *U : F->users())
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(U))
+        if (CB->getCalledOperand() == F && !CB->getFunction()->isConvergent()) {
+          CB->getFunction()->setConvergent();
+          Worklist.push_back(CB->getFunction());
+        }
+  }
+}
+
+// Simplify each function before it is force-inlined into the kernel, while
+// its parameter attributes (e.g. `dereferenceable` on a `const T&`) still let
+// SimplifyCFG fold short-circuited conditions into selects.
+void runPreInlineSimplification(llvm::Module &M, llvm::ModuleAnalysisManager &MAM) {
+  // before the simplification: calls to convergent functions must keep their control dependences
+  markConvergentCallers(M);
+  llvm::FunctionPassManager FPM;
+  FPM.addPass(llvm::GVNPass());
+  FPM.addPass(llvm::SimplifyCFGPass(llvm::SimplifyCFGOptions().hoistCommonInsts(true)));
+  llvm::ModulePassManager MPM;
+  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM)));
+  MPM.run(M, MAM);
+}
 
 void printModuleToFile(llvm::Module& M, const std::string& File,
                       const std::string& Header){
@@ -351,6 +396,10 @@ bool LLVMToBackendTranslator::prepareIR(llvm::Module &M) {
     GlobalInliningAttributorPass InliningPass{Kernels};
     InliningPass.run(M, MAM);
     MAM.clear();
+
+    runPreInlineSimplification(M, MAM);
+    MAM.clear();
+
     llvm::AlwaysInlinerPass AIP;
     AIP.run(M, MAM);
 
@@ -395,23 +444,23 @@ bool LLVMToBackendTranslator::prepareIR(llvm::Module &M) {
     // But we need to handle noalias-if-no-indirect-access before
     // dead argument elimination, since parameter index won't be correct
     // anymore afterwards!
-    llvm::SmallDenseMap<llvm::Function*, bool> KernelIsFreeOfIndirectAccess;
+    llvm::StringMap<bool> KernelIsFreeOfIndirectAccess;
     for(const auto& KN : Kernels) {
       if(auto* F = M.getFunction(KN)) {
-        KernelIsFreeOfIndirectAccess[F] = utils::IsFunctionFreeOfIndirectAccess(F);
+        KernelIsFreeOfIndirectAccess[KN] = utils::IsFunctionFreeOfIndirectAccess(F);
       }
     }
 
     for(auto& P : NoAliasIfNoIndirectAccessParameters) {
       auto* F = M.getFunction(P.first);
-      auto IsFreeOfIndirectAccess = [&](auto* F) -> bool {
-        auto It = KernelIsFreeOfIndirectAccess.find(F);
+      auto IsFreeOfIndirectAccess = [&](llvm::StringRef Name, auto* F) -> bool {
+        auto It = KernelIsFreeOfIndirectAccess.find(Name);
         if(It != KernelIsFreeOfIndirectAccess.end())
           return It->second;
         return utils::IsFunctionFreeOfIndirectAccess(F); 
       };
 
-      if(F && IsFreeOfIndirectAccess(F)) {
+      if(F && IsFreeOfIndirectAccess(P.first, F)) {
         for (int i : P.second) {
           HIPSYCL_DEBUG_INFO << "LLVMToBackend: Attaching noalias attribute to parameter " << i
                               << " of kernel " << P.first << "\n";
@@ -457,9 +506,7 @@ bool LLVMToBackendTranslator::prepareIR(llvm::Module &M) {
     for(auto& KN : Kernels) {
       KernelStats KS;
       KS.Name = KN;
-      KS.IsFreeOfIndirectAccess = false;
-      if(auto* F = M.getFunction(KN))
-        KS.IsFreeOfIndirectAccess = KernelIsFreeOfIndirectAccess[F];
+      KS.IsFreeOfIndirectAccess = KernelIsFreeOfIndirectAccess.lookup(KN);
       KernelCompilationStats.push_back(KS);
     }
 

@@ -20,7 +20,7 @@ the generic SSCP compilation flow.
   `VK_KHR_buffer_device_address` respectively.
 * The [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home) versions 1.4 or later
   for Vulkan loader, layers, headers, and other tools.
-* A `clspv` executable from commit `3d017c6d751cdabed1a5051b20c6bf5f71e8fd32`.
+* A `clspv` executable from commit `7d2f6f83443583d3572e2508e523b66a02816259`.
 * Linux, macOS, and Windows operating systems are tested in CI. Ubuntu 22.04 and later are the
   tested distributions for Linux. MacOS 15.7.4 is tested CI with MoltenVK. Windows server 2022
   is used with llvmpipe in CI. However on Windows there are sporadic failures in the `group_functions` suite
@@ -158,18 +158,13 @@ of variables.
 
 All the runtime functionality and synchronization of SYCL is expected to work, although
 some optional features are not supported. Most notably only device USM is available,
-and not host or shared USM. However, there is no support of backend interop at this time.
+and not host or shared USM. Backend interop is supported for devices, contexts,
+events and USM allocations, see [Interoperability with Vulkan](#interoperability-with-vulkan).
 
 The holes in support arise from deficiencies in the compilation of kernel code. Features
 which are not supported for use in kernels targeting Vulkan SPIR-V are:
 
 * Floating point atomics - Not supported, will generate incorrect results rather than error.
-* `marray` - Will fail to compile. SPIR-V does not support non-standard integer types without
-  the `SPV_INTEL_arbitrary_precision_integers` extension which clspv does not support. However,
-  using `marray` can generate such types in LLVM IR, for example an `i48` for `marray<short, 3>`. See the
-  [chipStar HipPromoteInts](https://github.com/CHIP-SPV/chipStar/blob/main/llvm_passes/HipPromoteInts.cpp)
-  LLVM pass as a possible way to resolve this.
-* group function variants - Unstable support, will fail to compile or generate incorrect results.
 
 ## Device Support
 
@@ -178,21 +173,150 @@ own bugs that need addressed (which may turn out to be not device specific once 
 
 Devices known to be well supported by the backend include:
 
-| Driver Name  | Driver Version    | Device Type          | Status
-| ------------ | ----------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
-| llvmpipe     | Mesa 25.0.7       | CPU                  | Well supported                                                                                  |
-| RADV Pheonix | Mesa 25.0.7       | AMD Integrated GPU   | Well supported                                                                                  |
-| RADV MI100   | Mesa 23.2.1       | AMD Discrete GPU     | Well Supported                                                                                  |
-| RADV MI210   | Mesa 23.2.1       | AMD Discrete GPU     | Many [Issues](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2123)                           |
-| Arc MTL      | Mesa 25.0.7       | Intel Integrated GPU | Issues with sub-groups                                                                          |
-| RTX 500      | NVIDIA 580.95.5.0 | NVIDIA Discrete GPU  | Issues with group functions tests & device stops being detected when running full sycl suite[1] |
-| MoltenVK     | Khronos 1.4.1     | Apple Integrated GPU | CI testing with Macos 15.7.4, [some](#issue-11) tests disabled                                  |
-| Swiftshader  | Google 5.0.0      | CPU                  | Poor support, no `Int64` or `VariablePointer` capabilities                                      |
-| V3D          | Mesa 25.0.7       | Broadcom iGPU        | Poor support, no `Int64` or `VariablePointer` capabilities                                      |
+| Driver Name  | Driver Version       | Device Type          | Status
+| ------------ | -------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------- |
+| llvmpipe     | Mesa 25.0.7          | CPU                  | Well supported                                                                                              |
+| RADV Pheonix | Mesa 25.0.7          | AMD Integrated GPU   | Well supported                                                                                              |
+| RADV MI100   | Mesa 23.2.1          | AMD Discrete GPU     | Well Supported                                                                                              |
+| RADV MI210   | Mesa 23.2.1          | AMD Discrete GPU     | Many [Issues](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2123)                                       |
+| Arc MTL      | Mesa 25.0.7          | Intel Integrated GPU | Issues with sub-groups                                                                                      |
+| RTX 500      | NVIDIA 580.95.5.0    | NVIDIA Discrete GPU  | Issues with group functions tests & device stops being detected when running full sycl suite[1]             |
+| MoltenVK     | Khronos 1.4.1        | Apple Integrated GPU | CI testing with Macos 15.7.4, [some](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2120) tests disabled |
+| Swiftshader  | Google 5.0.0         | CPU                  | Poor support, no `Int64` or `VariablePointer` capabilities                                                  |
+| V3D          | Mesa 25.0.7          | Broadcom iGPU        | Poor support, no `Int64` or `VariablePointer` capabilities                                                  |
+| Kosmic Krisp | Vulkan-sdk-1.4.341.1 | Apple Integrated GPU | Similar level of support to MoltenVK but more prone to hanging on an error than failing cleanly             |
+| Adreno 750   | Qualcomm 10ee450ed3  | Qualcomm iGPU        | Can run some kernels, driver fails to create Vulkan compute pipeline in many cases                          |
 
 Other devices are untested and support status is unknown.
 
 [1] A workaround to this issue is to set the `ACPP_PERSISTENT_RUNTIME=1` environment variable.
+
+## Interoperability with Vulkan
+
+The Vulkan backend exposes its native objects, allowing a SYCL application to
+share work and data with code that submits to Vulkan itself. This interop API
+is only available in builds with Vulkan support and when the Vulkan headers are
+available to user code. Check for the `SYCL_EXT_ACPP_BACKEND_VK` macro to detect
+the former, and for `ACPP_EXT_VK_INTEROP` to detect both. Since the
+interop API is expressed with the Vulkan C API, it does not require Vulkan-HPP.
+
+| What         | How                                                                 | Native type                                |
+| ------------ | ------------------------------------------------------------------- | ------------------------------------------ |
+| Platform     | `sycl::get_native<sycl::backend::vk>(platform)`                     | `VkInstance`                               |
+| Device       | `sycl::get_native<sycl::backend::vk>(device)`                       | `VkPhysicalDevice`                         |
+| Context      | `sycl::get_native<sycl::backend::vk>(context)`                      | `VkDevice`                                 |
+| Event        | `sycl::get_native<sycl::backend::vk>(event)`                        | `sycl::ext::acpp::vk_event_native_handle`      |
+| USM pointer  | `sycl::get_native_allocation<sycl::backend::vk>(ptr, context)`      | `sycl::ext::acpp::vk_allocation_native_handle` |
+| Import event | `sycl::make_event<sycl::backend::vk>(handle, context)`              | `sycl::ext::acpp::vk_event_native_handle`      |
+
+* `sycl::ext::acpp::vk_event_native_handle`: a timeline `VkSemaphore`, its signal value and the `VkDevice` it belongs to.
+* `sycl::ext::acpp::vk_allocation_native_handle`: the `VkBuffer` backing the allocation, the offset of `ptr` within it,
+   and the number of remaining bytes.
+
+`sycl::device` maps to `VkPhysicalDevice` and `sycl::context` to `VkDevice`,
+because a `VkPhysicalDevice` is an immutable description of the hardware, which
+is the role of `sycl::device`. While the logical device is the object
+that owns allocations and queues, which is the role of a `sycl::context`.
+
+A `sycl::ext::acpp::vk_allocation_native_handle` object's last member is the number of remaining bytes
+rather than size so that the members can be passed directly to
+`VkDescriptorBufferInfo {buffer, offset, range}` without any pointer arithmetic.
+
+Because the mapping must be unambiguous, `sycl::get_native<sycl::backend::vk>(context)`
+**requires that the context contains exactly one Vulkan device**. Note that the
+default context of a queue contains every Vulkan device of the system, so use a
+context created for the device instead, e.g. `sycl::context{q.get_device()}`.
+`sycl::make_event<sycl::backend::vk>()` uses the `device` member of the handle
+to find the device of the context the semaphore belongs to, which may only be
+left as `VK_NULL_HANDLE` if the context contains a single Vulkan device.
+
+`sycl::get_native<sycl::backend::vk>(queue)` is **not provided**, because
+AdaptiveCpp may use a different backend queue for each operation.
+
+### Sharing USM allocations
+
+Device USM pointers of the Vulkan backend are device addresses obtained from
+`VK_KHR_buffer_device_address`, and therefore always describe a region inside a
+`VkBuffer`. `sycl::get_native_allocation()` returns that buffer, which is what is
+needed to bind the memory as a descriptor. It accepts any pointer inside an
+allocation, not just its base pointer. For a pointer that does not belong to any
+allocation of the context, a `VK_NULL_HANDLE` `VkBuffer` is returned.
+
+```c++
+#include <sycl/sycl.hpp>
+#include <vulkan/vulkan_core.h>
+
+sycl::queue q;
+float *data = sycl::malloc_device<float>(1024, q);
+
+auto allocation = sycl::get_native_allocation<sycl::backend::vk>(
+    data + 16, q.get_context());
+// allocation.buffer is the VkBuffer, allocation.offset is the offset of
+// data + 16 within it, and allocation.size the number of bytes until the
+// end of the allocation.
+VkDescriptorBufferInfo buffer_info{allocation.buffer, allocation.offset,
+                                   allocation.size};
+```
+
+Two caveats apply when such a buffer is used by code outside of AdaptiveCpp:
+
+* The buffers are created with `VK_SHARING_MODE_EXCLUSIVE`. If the application
+  submits to a different queue family than the one AdaptiveCpp uses, it has to
+  perform queue family ownership transfers.
+* AdaptiveCpp only makes its writes available up to its own barriers. The
+  application needs to insert a buffer memory barrier with the appropriate
+  stage and access masks after waiting for AdaptiveCpp's work, and before
+  signalling a semaphore value that AdaptiveCpp waits on.
+
+### Synchronizing with Vulkan work
+
+Events of the Vulkan backend are backed by timeline semaphores of the
+`VkDevice` that AdaptiveCpp has created for the device. AdaptiveCpp submits the
+operation before returning the handle, and the application can wait for it on
+the host:
+
+```c++
+sycl::event e = q.parallel_for(sycl::range<1>{1024},
+                               [=](sycl::id<1> i) { data[i] = i[0]; });
+
+auto handle = sycl::get_native<sycl::backend::vk>(e);
+// handle.semaphore is a timeline VkSemaphore of handle.device, handle.value the
+// value it attains once the operation has completed.
+VkSemaphoreWaitInfo wait_info{};
+wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+wait_info.semaphoreCount = 1;
+wait_info.pSemaphores = &handle.semaphore;
+wait_info.pValues = &handle.value;
+vkWaitSemaphores(handle.device, &wait_info, UINT64_MAX);
+```
+
+The semaphore returned here is owned by AdaptiveCpp, and the **application must
+not signal values on it**: the runtime allocates the values of its own timeline,
+and signalling them from outside would satisfy its internal waits early. To make
+SYCL wait for application work, import an application owned timeline semaphore
+of the same `VkDevice` instead:
+
+```c++
+// The VkDevice that AdaptiveCpp has created for the queue's device
+VkDevice device =
+    sycl::get_native<sycl::backend::vk>(sycl::context{q.get_device()});
+
+// app_semaphore is a timeline semaphore created on device, which the
+// application signals app_value on, e.g. with vkSignalSemaphore() ...
+sycl::event imported = sycl::make_event<sycl::backend::vk>(
+    {app_semaphore, app_value, device}, q.get_context());
+
+q.submit([&](sycl::handler &cgh) {
+  cgh.depends_on(imported);
+  cgh.parallel_for(sycl::range<1>{1024}, [=](sycl::id<1> i) { data[i] *= 2; });
+});
+```
+
+### Limitations
+
+The interop API exposes the objects that AdaptiveCpp creates itself, it cannot
+adopt a `VkInstance` or `VkDevice` created by the application.
+There is no interop for `sycl::buffer`, images or samplers.
 
 ## Benchmarks
 
@@ -416,13 +540,23 @@ can detect and set.
 
 To implement the kernel functions declared by `libkernel` many of them are mapped to
 OpenCL-C builtin functions, which `clspv` then knows how to implement correctly for
-SPIR-V. However, clspv only supports OpenCL-C version 1.2 and some builtins (e.g.
-work-group collectives) require builtins from OpenCL 3.0. In such cases a more
-generic implementation is fallen back to.
+SPIR-V. clspv is not limited to the OpenCL-C 1.2 builtins: it also supports the
+OpenCL-C 2.0 atomic functions, `work_group_barrier` and `atomic_work_item_fence` with
+an explicit memory scope, and most of the sub-group builtins from `cl_khr_subgroups`
+and related extensions. See the clspv doc on
+[built-in functions](https://github.com/google/clspv/blob/main/docs/OpenCLCOnVulkan.md#built-in-functions)
+for details. Where clspv has no builtin for a SYCL feature, e.g. the work-group
+collective functions or relative sub-group shuffles, a more generic implementation
+is used instead.
 
 The existing spirv `libkernel` library is not used because it is implemented
 in terms of the
 [SPIRV-LLVM Translator IR expectations](https://github.com/KhronosGroup/SPIRV-LLVM-Translator/blob/main/docs/SPIRVRepresentationInLLVM.rst)
-which are not recognized by other tools like `clspv`. clspv however can
-represent spirv builtins in IR by using a function call to a mangled name prefixed with
-convention `_Z8spirv.op.<SPIRV OpCode>.<Mangled parameters>`.
+which are not recognized by other tools like `clspv`.
+
+clspv represents SPIR-V instructions internally as calls to functions named
+`_Z8spirv.op.<SPIRV OpCode>.<Mangled parameters>`. These are not used to implement
+`libkernel`, as they are not a documented clspv input format and only give access to
+the instructions that clspv already generates from OpenCL-C builtins. SYCL
+functionality missing from clspv should instead be added to clspv as OpenCL-C
+builtins.

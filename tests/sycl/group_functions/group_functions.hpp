@@ -372,10 +372,7 @@ using shuffle_test_types =
     boost::mp11::mp_push_back<test_types, detail::trivially_copyable_16_byte_type,
                               detail::trivially_copyable_12_byte_type>;
 
-template<int N, int M, typename T>
-class test_kernel;
-
-template<int CallingLine, typename T, typename DataGenerator, typename TestedFunction,
+template<typename T, typename DataGenerator, typename TestedFunction,
          typename ValidationFunction>
 void test_nd_group_function_1d(size_t elements_per_thread, DataGenerator dg,
                                TestedFunction f, ValidationFunction vf) {
@@ -392,13 +389,6 @@ void test_nd_group_function_1d(size_t elements_per_thread, DataGenerator dg,
   if(queue.get_device().get_backend() == sycl::backend::hip) {
     local_sizes = std::vector<size_t>{256};
     global_sizes = std::vector<size_t>{1024};
-  } else if (queue.get_device().get_backend() == sycl::backend::vk &&
-             std::string::npos !=
-                 queue.get_device().get_info<sycl::info::device::name>().find(
-                     "RADV")) {
-    // https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2127
-    local_sizes = std::vector<size_t>{128};
-    global_sizes = std::vector<size_t>{512};
   }
 
   for (int i = 0; i < local_sizes.size(); ++i) {
@@ -411,33 +401,53 @@ void test_nd_group_function_1d(size_t elements_per_thread, DataGenerator dg,
     dg(host_buf, local_size, global_size);
 
     std::vector<T> original_host_buf(host_buf);
+    std::vector<int32_t> local_mem_check(global_size, -1);
 
     {
       sycl::buffer<T, 1> buf{host_buf.data(), host_buf.size()};
       sycl::buffer<uint32_t, 1> used_sgrp_size_buffer(&used_sgrp_size, 1);
+      sycl::buffer<int32_t, 1> local_mem_check_buf{local_mem_check.data(), local_mem_check.size()};
 
       queue.submit([&](sycl::handler &cgh) {
         using namespace sycl::access;
         auto acc = buf.template get_access<mode::read_write>(cgh);
         auto sgpr_size_acc = used_sgrp_size_buffer.template get_access<mode::read_write>(cgh);
-        cgh.parallel_for<class test_kernel<1, CallingLine, T>>(
+        auto local_check_acc = local_mem_check_buf.template get_access<mode::write>(cgh);
+        sycl::local_accessor<int32_t, 1> local_mem{sycl::range<1>{local_size}, cgh};
+        cgh.parallel_for(
           sycl::nd_range<1>{global_size, local_size},
           [=](sycl::nd_item<1> item) {
           auto g  = item.get_group();
           auto sg = item.get_sub_group();
+          const size_t lid = item.get_local_linear_id();
+          const size_t gid = item.get_global_linear_id();
+          local_mem[lid] = static_cast<int32_t>(gid + 1);
+          sycl::group_barrier(g);
 
-          T local_value = acc[item.get_global_linear_id()];
+          T local_value = acc[gid];
           sgpr_size_acc[0] =  sg.get_max_local_range().size();
-          f(acc, item.get_global_linear_id(), sg, g, local_value);
+          f(acc, gid, sg, g, local_value);
+
+          sycl::group_barrier(g);
+          local_check_acc[gid] = local_mem[lid];
         });
       });
     }
 
+    for (size_t j = 0; j < global_size; ++j) {
+      const int32_t expected = static_cast<int32_t>(j + 1);
+      if (local_mem_check[j] != expected) {
+        BOOST_TEST(local_mem_check[j] == expected,
+                   "Local memory corrupted at global index " << j
+                   << " (local_size=" << local_size << ")");
+        break;
+      }
+    }
     vf(host_buf, original_host_buf,used_sgrp_size, local_size, global_size);
   }
 }
 
-template<int CallingLine, typename T, typename DataGenerator, typename TestedFunction,
+template<typename T, typename DataGenerator, typename TestedFunction,
          typename ValidationFunction>
 void test_nd_group_function_2d(size_t elements_per_thread, DataGenerator dg,
                                TestedFunction f, ValidationFunction vf) {
@@ -454,13 +464,6 @@ void test_nd_group_function_2d(size_t elements_per_thread, DataGenerator dg,
 
   if(queue.get_device().get_backend() == sycl::backend::hip) {
     // currently only groupsizes between 128 and 256 are supported for HIP
-    local_sizes = std::vector<size_t>{16};
-    global_sizes = std::vector<size_t>{32};
-  } else if (queue.get_device().get_backend() == sycl::backend::vk &&
-             std::string::npos !=
-                 queue.get_device().get_info<sycl::info::device::name>().find(
-                     "RADV")) {
-    // https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2127
     local_sizes = std::vector<size_t>{16};
     global_sizes = std::vector<size_t>{32};
   }
@@ -482,7 +485,7 @@ void test_nd_group_function_2d(size_t elements_per_thread, DataGenerator dg,
         using namespace sycl::access;
         auto acc = buf.template get_access<mode::read_write>(cgh);
 
-        cgh.parallel_for<class test_kernel<2, CallingLine, T>>(
+        cgh.parallel_for(
           sycl::nd_range<2>{sycl::range<2>(global_size, global_size), sycl::range<2>(local_size, local_size)},
           [=](sycl::nd_item<2> item) {
           auto   g                = item.get_group();

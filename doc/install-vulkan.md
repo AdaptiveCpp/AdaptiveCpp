@@ -297,12 +297,33 @@ wait_info.pValues = &handle.value;
 vkWaitSemaphores(handle.device, &wait_info, UINT64_MAX);
 ```
 
-A submission can only wait on the semaphore if it is made to a queue of
+A GPU submission can only wait on the semaphore if it is made to a queue of
 `handle.device`, which an application can only do from inside a custom
 operation, see [Submitting to the native queue](#submitting-to-the-native-queue).
 As AdaptiveCpp does not enable synchronization2, such a submission has to use
 `vkQueueSubmit()` with a `VkTimelineSemaphoreSubmitInfo`, not
-`vkQueueSubmit2()`.
+`vkQueueSubmit2()`:
+
+```c++
+// Inside a custom operation, with native_queue from
+// h.get_native_queue<sycl::backend::vk>(), and cmd_buf recorded on
+// native_queue.device. handle is the native event from above.
+VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+VkTimelineSemaphoreSubmitInfo timeline_info{};
+timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+timeline_info.waitSemaphoreValueCount = 1;
+timeline_info.pWaitSemaphoreValues = &handle.value;
+
+VkSubmitInfo submit_info{};
+submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+submit_info.pNext = &timeline_info;
+submit_info.waitSemaphoreCount = 1;
+submit_info.pWaitSemaphores = &handle.semaphore;
+submit_info.pWaitDstStageMask = &wait_stage;
+submit_info.commandBufferCount = 1;
+submit_info.pCommandBuffers = &cmd_buf;
+vkQueueSubmit(native_queue.queue, 1, &submit_info, VK_NULL_HANDLE);
+```
 
 The semaphore returned here is owned by AdaptiveCpp, and the **application must
 not signal values on it**: the runtime allocates the values of its own timeline,

@@ -92,11 +92,12 @@ private:
   vk::CommandBuffer get_command_buffer();
   void retire_finished_cmd_bufs();
 
+  void set_profiling_wait_value(uint64_t value);
   void submit_command_buffer(vk::CommandBuffer &cmd_buf);
-  // Submits a batch that waits on the previous timeline value and pending
-  // dependencies on other queues, executes cmd_buf unless it is null, and
-  // signals the next timeline value, which is returned.
   uint64_t submit_batch(const vk::CommandBuffer *cmd_buf);
+  result
+  submit_custom_operation(kernel_operation &op, const dag_node_ptr &node,
+                          const rt::backend_kernel_launch_capabilities &cap);
 
   vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
                                            std::size_t size);

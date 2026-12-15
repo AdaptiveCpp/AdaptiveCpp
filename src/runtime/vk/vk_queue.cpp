@@ -62,8 +62,8 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
       static_cast<vk_hardware_context *>(hw_manager->get_device(device_index));
   auto &device = _dev_ctx->get_device();
 
-  _native_handle = sycl::ext::acpp::vk_queue_native_handle{*_dev_ctx->get_queue(),
-                                          _dev_ctx->get_queue_index(), *device};
+  _native_handle = sycl::ext::acpp::vk_queue_native_handle{
+      *_dev_ctx->get_queue(), _dev_ctx->get_queue_index(), *device};
 
   _dev_has_khr_calibrated_timestamps = _dev_ctx->are_extensions_enabled(
       vk_device_extensions::khr_calibrated_timestamps);
@@ -559,27 +559,32 @@ void vk_queue::retire_finished_cmd_bufs() {
   }
 }
 
-void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
+void vk_queue::set_profiling_wait_value(uint64_t value) {
   if (_profiling) {
     // Only let a user read the timestamps after the signal semaphore has fired
-    const uint64_t signal_value = _timeline_value + 1;
     if (_profiling->start_time) {
-      _profiling->start_time->set_semaphore_wait_val(signal_value);
+      _profiling->start_time->set_semaphore_wait_val(value);
     }
     if (_profiling->finish_time) {
-      _profiling->finish_time->set_semaphore_wait_val(signal_value);
+      _profiling->finish_time->set_semaphore_wait_val(value);
     }
   }
+}
 
+void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   const uint64_t signal_value = submit_batch(&cmd_buf);
+  // Only let a user read the timestamps after the signal semaphore has fired
+  set_profiling_wait_value(signal_value);
   // Track the command-buffer and signal val as executing
   _executing_cmd_bufs.insert(
       {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
   retire_finished_cmd_bufs();
 }
 
+// Submits a batch that waits on the previous timeline value and pending
+// dependencies on other queues, executes cmd_buf unless it is null, and
+// signals the next timeline value, which is returned.
 uint64_t vk_queue::submit_batch(const vk::CommandBuffer *cmd_buf) {
-  // Set new timeline semaphore values
   const uint64_t wait_value = _timeline_value;
   const uint64_t signal_value = ++_timeline_value;
 
@@ -628,27 +633,25 @@ result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
   rt::backend_kernel_launch_capabilities cap;
   cap.provide_sscp_invoker(&_sscp_invoker);
   profile_if_enabled(op, node);
-  if (!op.get_launcher().is_custom_operation()) {
-    return op.get_launcher().invoke(backend_id::vk, this, cap, node.get());
+  if (op.get_launcher().is_custom_operation()) {
+    return submit_custom_operation(op, node, cap);
   }
+  return op.get_launcher().invoke(backend_id::vk, this, cap, node.get());
+}
 
-  // Custom operations may submit their own work to the native queue, so
-  // prevent the other queues of the device from submitting to it meanwhile.
+result vk_queue::submit_custom_operation(
+    kernel_operation &op, const dag_node_ptr &node,
+    const rt::backend_kernel_launch_capabilities &cap) {
+  // Custom operations may submit their own work to the VK queue, so
+  // prevent the other SYCL queues of the device from submitting to it
+  // meanwhile.
   std::lock_guard<std::recursive_mutex> lock{_dev_ctx->get_queue_mutex()};
 
-  // The second synchronization scope of a semaphore wait operation includes
-  // all commands that occur later in submission order. Waiting for the
-  // preceding work and the dependencies of the operation therefore also
-  // orders everything the custom operation submits after them.
+  // Enforces ordering on command dependencies
   submit_batch(nullptr);
 
-  // Operations are timed on the device through timestamp queries, which the
-  // runtime writes at the start and end of the command buffers it records.
-  // The work of a custom operation is recorded by the application though, so
-  // these queries would never be written, and reading them would block
-  // forever. Like the Metal backend, report host timestamps instead, taken
-  // before and after the custom operation is invoked. These do not measure the
-  // execution of the work the custom operation submits.
+  // Use host timestamps for profiling as we don't have visibility into the
+  // GPU task that the user sets
   if (_profiling && _profiling->start_time) {
     _profiling->start_time->take_host_timestamp();
   }
@@ -659,21 +662,13 @@ result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
     _profiling->finish_time->take_host_timestamp();
   }
 
-  // The first synchronization scope of a semaphore signal operation includes
-  // all commands that occur earlier in submission order, so the operation
-  // completes only once everything it has submitted has completed.
-  const uint64_t completion_value = submit_batch(nullptr);
+  // Enforces ordering for commands which depend on this
+  const uint64_t signal_value = submit_batch(nullptr);
 
-  if (_profiling) {
-    // As for other operations, only let a user read the timestamps once the
-    // operation has completed
-    if (_profiling->start_time) {
-      _profiling->start_time->set_semaphore_wait_val(completion_value);
-    }
-    if (_profiling->finish_time) {
-      _profiling->finish_time->set_semaphore_wait_val(completion_value);
-    }
-  }
+  // We set profiling wait values so that `event::get_profiling_info()` blocks
+  // until command completion. This does not affect the value of the timestamp
+  // but gives consistent behavior for this API call with other command types.
+  set_profiling_wait_value(signal_value);
   return res;
 }
 

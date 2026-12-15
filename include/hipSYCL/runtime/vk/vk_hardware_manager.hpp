@@ -94,8 +94,7 @@ public:
     return _physical_device;
   }
   vk::raii::Queue &get_queue() { return _queue; }
-  // Has to be held while submitting to get_queue(), which is externally
-  // synchronized and shared by all vk_queues of the device. Custom operations
+  // Has to be held while submitting to _queue. Custom operations
   // hold it while they may submit to the queue themselves.
   std::recursive_mutex &get_queue_mutex() { return *_queue_mutex; }
   uint32_t get_queue_index() const { return _queue_index; }
@@ -126,7 +125,6 @@ private:
   vk::raii::Device _device = nullptr;
   uint32_t _queue_index = UINT32_MAX;
   vk::raii::Queue _queue = nullptr;
-  // Held indirectly so that vk_hardware_context remains movable
   std::unique_ptr<std::recursive_mutex> _queue_mutex =
       std::make_unique<std::recursive_mutex>();
   vk::PhysicalDeviceProperties _properties{};

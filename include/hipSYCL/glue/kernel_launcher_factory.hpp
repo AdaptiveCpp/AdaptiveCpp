@@ -11,6 +11,8 @@
 #ifndef HIPSYCL_KERNEL_LAUNCHER_FACTORY_HPP
 #define HIPSYCL_KERNEL_LAUNCHER_FACTORY_HPP
 
+#include <optional>
+#include <type_traits>
 #include <vector>
 #include <memory>
 
@@ -44,13 +46,22 @@ namespace glue {
 /// Note: For basic parallel for kernels, local range may argument may be ignored.
 ///       If it is non-0, it *may* be used as a hint for the backend.
 template <class KernelNameTag, rt::kernel_type Type, int Dim, class Kernel,
-          typename... Reductions>
+          class Offset>
 rt::kernel_launcher
-make_kernel_launcher(sycl::id<Dim> offset, sycl::range<Dim> local_range,
+make_kernel_launcher(Offset kernel_offset, sycl::range<Dim> local_range,
                      sycl::range<Dim> global_range,
                      std::size_t dynamic_local_memory, Kernel k) {
 
   using name_traits = kernel_name_traits<KernelNameTag, Kernel>;
+
+  // Keep the absence of an offset visible to SSCP until kernel selection.
+  // The other launchers always take a concrete id.
+  constexpr bool MayHaveOffset = !std::is_same_v<Offset, std::nullopt_t>;
+  static_assert(!MayHaveOffset || std::is_same_v<Offset, sycl::id<Dim>>,
+                "Expected a matching sycl::id or std::nullopt");
+  sycl::id<Dim> offset{};
+  if constexpr (MayHaveOffset)
+    offset = kernel_offset;
 
   kernel_launcher_data static_launcher_data;
   common::auto_small_vector<std::unique_ptr<rt::backend_kernel_launcher>>
@@ -76,7 +87,7 @@ make_kernel_launcher(sycl::id<Dim> offset, sycl::range<Dim> local_range,
 #if defined(__ACPP_ENABLE_LLVM_SSCP_TARGET__) && \
   !defined(SYCL_DEVICE_ONLY)
   {
-    sscp_kernel_launcher::create<name_traits, Type>(
+    sscp_kernel_launcher::create<name_traits, Type, MayHaveOffset>(
         static_launcher_data, offset, global_range, local_range,
         dynamic_local_memory, k);
   }

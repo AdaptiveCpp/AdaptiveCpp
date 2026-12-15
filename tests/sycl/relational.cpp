@@ -95,37 +95,24 @@ namespace {
 
   // utility functions for generic testing
 
-  template<typename DT, int D>
-  auto get_subvector(const vec<DT, 16> &v) {
-    if constexpr(D==0) {
-      return v.template swizzle<0>();
-    } else if constexpr(D==1) {
-      return vec<DT, 1>{v.template swizzle<0>()};
-    } else if constexpr(D==2) {
-      return vec<DT, 2>{v.template swizzle<0,1>()};
-    } else if constexpr(D==3) {
-      return vec<DT, 3>{v.template swizzle<0,1,2>()};
-    } else if constexpr(D==4) {
-      return vec<DT, 4>{v.template swizzle<0,1,2,3>()};
-    } else if constexpr(D==8) {
-      return vec<DT, 8>{v.template swizzle<0,1,2,3,4,5,6,7>()};
-    } else if constexpr(D==16) {
-      return v;
-    }
-  }
-
   template<typename TargetT>
-  auto get_subdata(const vec<vector_elem_t<TargetT>, 16> &v) {
+  auto get_subdata(const std::array<vector_elem_t<TargetT>, 16> &v) {
     constexpr int D = vector_length_v<TargetT>;
     using DT = vector_elem_t<TargetT>;
-    if constexpr (sycl::detail::is_marray_v<TargetT>) {
+    if constexpr (std::is_scalar_v<TargetT>) {
+      return v[0];
+    } else if constexpr (sycl::detail::is_marray_v<TargetT>) {
       marray<DT, D> res{};
       for (int i = 0; i < D; ++i) {
         res[i] = v[i];
       }
       return res;
     } else {
-      return get_subvector<DT, D>(v);
+      vec<DT, D> res{};
+      for (int i = 0; i < D; ++i) {
+        res[i] = v[i];
+      }
+      return res;
     }
   }
 
@@ -175,7 +162,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(rel_genfloat_unary, T,
   {
     auto inputs  = in.get_host_access();
     auto outputs = out.get_host_access();
-    s::vec<DT, 16> v{NAN, INFINITY, INFINITY - INFINITY,
+    std::array<DT, 16> v{NAN, INFINITY, INFINITY - INFINITY,
 		     0.0, 0.0/0.0, 1.0/0.0, sqrt(-1),
 		     std::numeric_limits<float>::min(),
 		     std::numeric_limits<float>::denorm_min(),
@@ -255,13 +242,13 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(rel_genfloat_binary, T,
     auto inputs1  = in1.get_host_access();
 	auto inputs2  = in2.get_host_access();
     auto outputs = out.get_host_access();
-    s::vec<DT, 16> v1{
+    std::array<DT, 16> v1{
       DT(1.0), DT(1.0), DT(2.0), std::numeric_limits<DT>::quiet_NaN(),
       DT(1.0), DT(0.0), std::numeric_limits<DT>::infinity(),
       -std::numeric_limits<DT>::infinity(), DT(0.0), /*std::numeric_limits<DT>::denorm_min()*/ /* metal: denorm == 0 => true, temporary disable input */
       DT(-1.0), DT(17.0), DT(-4.0), DT(-2.0), DT(3.0), DT(5.0), DT(-0.0)
     };
-    s::vec<DT, 16> v2{
+    std::array<DT, 16> v2{
       DT(1.0), DT(2.0), DT(1.0), DT(1.0),
       std::numeric_limits<DT>::quiet_NaN(), DT(-0.0), std::numeric_limits<DT>::infinity(),
       std::numeric_limits<DT>::infinity(), DT(0.0),
@@ -358,7 +345,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(rel_genint_unary_reduction, T, rel_test_genints)
     
     using OutType = std::conditional_t<s::detail::is_marray_v<T>, bool, int>;
     constexpr int FUN_COUNT = 2;
-    constexpr int CASE_COUNT = 4;
+    constexpr int CASE_COUNT = 5;
     
     // build inputs and allocate outputs
     
@@ -370,37 +357,39 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(rel_genint_unary_reduction, T, rel_test_genints)
         auto inputs = in.get_host_access();
         auto outputs = out.get_host_access();
         
-        s::vec<DT, 16> v1{
+        std::array<DT, 16> v1{
             DT(-1), DT(-2), DT(-3), DT(-4),
             DT(-5), DT(-6), DT(-7), DT(-8),
             DT(-9), DT(-10), DT(-11), DT(-12),
             DT(-13), DT(-14), DT(-15), DT(-16)
         };
-        s::vec<DT, 16> v2{
+        std::array<DT, 16> v2{
             DT(0), DT(1), DT(2), DT(3),
             DT(4), DT(5), DT(6), DT(7),
             DT(8), DT(9), DT(10), DT(11),
             DT(12), DT(13), DT(14), DT(15)
         };
         v2[D - 1] = DT(-1);
-        s::vec<DT, 16> v3{
+        std::array<DT, 16> v3{
             DT(-1), DT(-2), DT(-3), DT(-4),
             DT(-5), DT(-6), DT(-7), DT(-8),
             DT(-9), DT(-10), DT(-11), DT(-12),
             DT(-13), DT(-14), DT(-15), DT(-16)
         };
         v3[D - 1] = DT(0);
-        s::vec<DT, 16> v4{
+        std::array<DT, 16> v4{
             DT(0), DT(1), DT(2), DT(3),
             DT(4), DT(5), DT(6), DT(7),
             DT(8), DT(9), DT(10), DT(11),
             DT(12), DT(13), DT(14), DT(15)
         };
+        std::array<DT, 16> v5{};
         inputs[0] = get_subdata<T>(v1);
         inputs[1] = get_subdata<T>(v2);
         inputs[2] = get_subdata<T>(v3);
         inputs[3] = get_subdata<T>(v4);
-        
+        inputs[4] = get_subdata<T>(v5);
+
         for (int i = 0; i < FUN_COUNT * CASE_COUNT; ++i) {
             outputs[i] = OutType{0};
         }

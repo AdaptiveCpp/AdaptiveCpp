@@ -458,6 +458,13 @@ void MetalEmitter::emitIntrinsicHelpers() {
     if (a.w != b.w) return as_type<int>(a.w) < as_type<int>(b.w);
     return __u128_lt(a, b);
   }
+
+  inline uint4 __u128_lshr(uint4 a, uint n) {
+    for (; n >= 32; n -= 32) a = uint4(a.y, a.z, a.w, 0);
+    if (n == 0) return a;
+    return uint4((a.x >> n) | (a.y << (32 - n)), (a.y >> n) | (a.z << (32 - n)),
+                 (a.z >> n) | (a.w << (32 - n)), a.w >> n);
+  }
 )__";
 
   os << "\n";
@@ -906,7 +913,9 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
       const char* fmt;
     };
     CastEntry table[] = {
-      // trunc i128 -> i32
+      // trunc i128 -> i8, i16, i32
+      {"uint4", "uchar",  "(uchar){src}.x"},
+      {"uint4", "ushort", "(ushort){src}.x"},
       {"uint4", "uint",  "{src}.x"},
       // trunc i128 -> i64
       {"uint4", "ulong", "as_type<ulong>({src}.xy)"},
@@ -974,6 +983,8 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
     os << indent(level) << name << " = (" << destSigned << ") " << src << "; // " << instToString(*CI) << "\n";
   } else if (srcType == "uint4" || destType == "uint4") {
     return emitUint4Cast();
+  } else if (isa<TruncInst>(CI) && CI->getDestTy()->isIntOrIntVectorTy(1)) {
+    os << indent(level) << name << " = (" << destType << ")(" << src << " & 1); // " << instToString(*CI) << "\n";
   } else {
     os << indent(level) << name << " = (" << destType << ") " << src << "; // " << instToString(*CI) << "\n";
   }
@@ -1090,6 +1101,8 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
           os << indent(level) << name << " = uint4(" << _z << "," << _w << ",0,0); // " << instToString(*BO) << "\n";
         } else if (shiftAmount == 96) {
           os << indent(level) << name << " = uint4(" << _w << ",0,0,0); // " << instToString(*BO) << "\n";
+        } else if (shiftAmount < 128) {
+          os << indent(level) << name << " = __u128_lshr(" << lhs << ", " << shiftAmount << "); // " << instToString(*BO) << "\n";
         } else {
           errorMsg = "ERROR: Unsupported uint4 logical right shift amount: " + rhs;
         }

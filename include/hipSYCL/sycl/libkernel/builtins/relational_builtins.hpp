@@ -150,8 +150,19 @@ struct is_valid_relational_integer
     template<typename Gen1> \
     HIPSYCL_BUILTIN \
         std::enable_if_t<detail::builtin_inputs_are_compatible_v<Gen1> \
-                             && detail::builtin_input_is_nonscalar_v<Gen1> && tester<Gen1>::value, \
-                         std::conditional_t<detail::is_marray_v<Gen1>, bool, int>> \
+                             && detail::builtin_input_is_nonscalar_v<Gen1> && tester<Gen1>::value \
+                             && !detail::is_marray_v<Gen1>, \
+                         int> \
+        builtin_name(Gen1 x) noexcept \
+    { \
+        return builtin_func(x); \
+    } \
+    template<typename Gen1> \
+    HIPSYCL_BUILTIN \
+        std::enable_if_t<detail::builtin_inputs_are_compatible_v<Gen1> \
+                             && detail::builtin_input_is_nonscalar_v<Gen1> && tester<Gen1>::value \
+                             && detail::is_marray_v<Gen1>, \
+                         bool> \
         builtin_name(const Gen1& x) noexcept \
     { \
         return builtin_func(x); \

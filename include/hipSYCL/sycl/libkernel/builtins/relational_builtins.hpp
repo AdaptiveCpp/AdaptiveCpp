@@ -152,7 +152,7 @@ struct is_valid_relational_integer
         std::enable_if_t<detail::builtin_inputs_are_compatible_v<Gen1> \
                              && detail::builtin_input_is_nonscalar_v<Gen1> && tester<Gen1>::value, \
                          std::conditional_t<detail::is_marray_v<Gen1>, bool, int>> \
-        builtin_name(Gen1 x) noexcept \
+        builtin_name(const Gen1& x) noexcept \
     { \
         return builtin_func(x); \
     }

@@ -11,6 +11,7 @@
 #include "hipSYCL/common/debug.hpp"
 #include "hipSYCL/common/appdb.hpp"
 #include "hipSYCL/common/filesystem.hpp"
+#include "hipSYCL/common/detail/native_path.hpp"
 #include "hipSYCL/runtime/kernel_configuration.hpp"
 #include <fstream>
 #include <type_traits>
@@ -115,7 +116,8 @@ appdb::appdb(const std::string& db_path)
 : _db_path{db_path}, _lock{0}, _was_modified{false} {
 
   if(filesystem::exists(db_path)) {
-    std::ifstream file{_db_path, std::ios::in | std::ios::binary | std::ios::ate};
+    std::ifstream file{native_path::from_utf8(_db_path).c_str(),
+                       std::ios::in | std::ios::binary | std::ios::ate};
     if (!file.is_open())
       return;
     std::streamsize file_size = file.tellg();

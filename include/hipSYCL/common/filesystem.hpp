@@ -25,6 +25,7 @@ namespace common {
 
 namespace filesystem {
 
+// Path strings use UTF-8 on Windows and native filename bytes on POSIX
 ACPP_COMMON_EXPORT std::string get_install_directory();
 ACPP_COMMON_EXPORT std::string get_lib_directory();
 // returns path to running program.

@@ -12,6 +12,7 @@
 #include "hipSYCL/common/config.hpp"
 #include "hipSYCL/common/debug.hpp"
 #include "hipSYCL/common/dylib_loader.hpp"
+#include "hipSYCL/common/detail/native_path.hpp"
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/runtime/application.hpp"
 #include "hipSYCL/runtime/device_id.hpp"
@@ -90,28 +91,24 @@ std::vector<fs::path> get_plugin_search_paths()
 #else
   #define ACPP_BACKEND_LIB_FOLDER "bin"
 
-  if(HMODULE handle = GetModuleHandleA(HIPSYCL_RT_LIBRARY_NAME))
-  {
-    std::vector<char> path_buffer(MAX_PATH);
-    while(GetModuleFileNameA(handle, path_buffer.data(), path_buffer.size()) == path_buffer.size())
-    {
-      path_buffer.resize(path_buffer.size() * 2);
-      if(path_buffer.size() >= 1024*1024) // 1MB paths? sure. I think it's time to give up...
-        break;
-    }
-    AddDllDirectory(fs::path{path_buffer.data()}.parent_path().c_str());
-    paths.emplace_back(fs::path{path_buffer.data()}.parent_path() / "hipSYCL");
+  auto module_path = native_path::module_filename(HIPSYCL_RT_LIBRARY_NAME);
+  if(!module_path.empty()) {
+    auto module_dir = fs::path{module_path}.parent_path();
+    AddDllDirectory(module_dir.c_str());
+    paths.emplace_back(module_dir / "hipSYCL");
   }
 #endif
 
   if(auto install_dir = hipsycl::common::filesystem::get_install_directory(); !install_dir.empty()) {
+    auto lib_dir = fs::path{native_path::from_utf8(install_dir)} / ACPP_BACKEND_LIB_FOLDER;
 #ifdef _WIN32
-    AddDllDirectory((fs::path(install_dir) / ACPP_BACKEND_LIB_FOLDER).c_str());
+    AddDllDirectory(lib_dir.c_str());
 #endif
-    paths.emplace_back(fs::path(install_dir) / ACPP_BACKEND_LIB_FOLDER / "hipSYCL");
+    paths.emplace_back(lib_dir / "hipSYCL");
   }
 
-  const auto install_prefixed_path = fs::path{HIPSYCL_INSTALL_PREFIX} / ACPP_BACKEND_LIB_FOLDER / "hipSYCL";
+  const auto install_prefixed_path =
+      fs::path{native_path::from_utf8(HIPSYCL_INSTALL_PREFIX)} / ACPP_BACKEND_LIB_FOLDER / "hipSYCL";
 
   if(paths.empty()
       || !fs::is_directory(paths.back())
@@ -165,24 +162,25 @@ void backend_loader::query_backends() {
   for(const fs::path& backend_lib_path : backend_lib_paths) {
     if(!fs::is_directory(backend_lib_path)) {
       HIPSYCL_DEBUG_INFO << "backend_loader: Backend lib search path candidate does not exists: "
-                        << backend_lib_path << std::endl;
+                        << common::native_path::to_utf8(backend_lib_path.native()) << std::endl;
       continue;
     }
 
     HIPSYCL_DEBUG_INFO << "backend_loader: Searching path for backend libs: '"
-                      << backend_lib_path << "'" << std::endl;
+                      << common::native_path::to_utf8(backend_lib_path.native()) << "'" << std::endl;
 
     for (const fs::directory_entry &entry :
         fs::directory_iterator(backend_lib_path)) {
 
       if(fs::is_regular_file(entry.status())){
         auto p = entry.path();
-        if (p.extension().string() == shared_lib_extension) {
+        if (p.extension() == fs::path{shared_lib_extension}) {
+          auto filename = common::native_path::to_utf8(p.native());
           std::string backend_name;
           void *handle;
-          if (load_plugin(p.string(), handle, backend_name)) {
+          if (load_plugin(filename, handle, backend_name)) {
             if(!has_backend(backend_name) && is_plugin_active(backend_name)){
-              HIPSYCL_DEBUG_INFO << "backend_loader: Successfully opened plugin: " << p
+              HIPSYCL_DEBUG_INFO << "backend_loader: Successfully opened plugin: " << filename
                                 << " for backend '" << backend_name << "'"
                                 << std::endl;
               _handles.emplace_back(std::make_pair(backend_name, handle));

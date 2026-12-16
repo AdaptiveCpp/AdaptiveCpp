@@ -720,48 +720,52 @@ HIPSYCL_BUILTIN bool __acpp_isunordered(T x, T y) noexcept
   return __acpp_isnan(x) || __acpp_isnan(y);
 }
 
-template<class T>
-HIPSYCL_BUILTIN auto __acpp_all(const T& x) noexcept
+template<std::size_t N>
+HIPSYCL_BUILTIN bool __acpp_all(const marray<bool, N>& x) noexcept
 {
-    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
-        for (size_t i = 0; i < T::size(); ++i) {
-            if (!x[i]) {
-                return false;
-            }
+    for (std::size_t i = 0; i < N; ++i) {
+        if (!x[i]) {
+            return false;
         }
-        return true;
-    } else {
-        bool all_msb_set = true;
-        for (size_t i = 0; i < T::size(); ++i) {
-            if (x[i] >= 0) {
-                all_msb_set = false;
-                break;
-            }
-        }
-        return static_cast<int>(all_msb_set);
     }
+    return true;
 }
 
 template<class T>
-HIPSYCL_BUILTIN auto __acpp_any(const T& x) noexcept
+HIPSYCL_BUILTIN int __acpp_all(const T& x) noexcept
 {
-    if constexpr (std::is_same_v<std::remove_cv_t<T>, marray<bool, T::size()>>) {
-        for (size_t i = 0; i < T::size(); ++i) {
-            if (x[i]) {
-                return true;
-            }
+    bool all_msb_set = true;
+    for (std::size_t i = 0; i < T::size(); ++i) {
+        if (x[i] >= 0) {
+            all_msb_set = false;
+            break;
         }
-        return false;
-    } else {
-        bool no_msb_set = true;
-        for (size_t i = 0; i < T::size(); ++i) {
-            if (x[i] < 0) {
-                no_msb_set = false;
-                break;
-            }
-        }
-        return static_cast<int>(!no_msb_set);
     }
+    return static_cast<int>(all_msb_set);
+}
+
+template<std::size_t N>
+HIPSYCL_BUILTIN bool __acpp_any(const marray<bool, N>& x) noexcept
+{
+    for (std::size_t i = 0; i < N; ++i) {
+        if (x[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<class T>
+HIPSYCL_BUILTIN int __acpp_any(const T& x) noexcept
+{
+    bool no_msb_set = true;
+    for (std::size_t i = 0; i < T::size(); ++i) {
+        if (x[i] < 0) {
+            no_msb_set = false;
+            break;
+        }
+    }
+    return static_cast<int>(!no_msb_set);
 }
 
 }

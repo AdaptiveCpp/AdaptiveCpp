@@ -126,12 +126,26 @@ if( NUMA_INCLUDE_DIR AND NUMA_LIBRARY)
   target_include_directories(sycl_tests PRIVATE ${NUMA_INCLUDE_DIR})
 endif()
 
+# Vulkan backend interop tests are only built if the Vulkan headers are found
+find_package(Vulkan QUIET)
+if(Vulkan_INCLUDE_DIR)
+  target_include_directories(sycl_tests PRIVATE ${Vulkan_INCLUDE_DIR})
+endif()
+
 add_sycl_to_target(TARGET sycl_tests)
 
 add_executable(rt_tests 
   runtime/runtime_test_suite.cpp 
   runtime/dag_builder.cpp
   runtime/data.cpp)
+
+find_package(Vulkan QUIET)
+find_path(ACPP_TEST_VULKAN_INCLUDE_DIR vulkan/vulkan_raii.hpp
+  HINTS ${Vulkan_INCLUDE_DIRS} ${Vulkan_INCLUDE_DIR})
+if(ACPP_TEST_VULKAN_INCLUDE_DIR)
+  target_sources(rt_tests PRIVATE runtime/vk_allocator.cpp)
+  target_include_directories(rt_tests PRIVATE ${ACPP_TEST_VULKAN_INCLUDE_DIR})
+endif()
 
 target_include_directories(rt_tests PRIVATE ${Boost_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR} ${OpenMP_CXX_INCLUDE_DIRS})
 target_link_libraries(rt_tests PRIVATE Threads::Threads)

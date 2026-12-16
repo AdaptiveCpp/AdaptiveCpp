@@ -477,8 +477,8 @@ if(BUILD_CLANG_PLUGIN)
     endif()
   endif()
   if(ENFORCE_COMPATIBLE_LLVM AND NOT ACPP_EXPERIMENTAL_LLVM)
-    if(${LLVM_VERSION_MAJOR} GREATER 21)
-      message(SEND_ERROR "LLVM versions greater than 21 are not yet tested/supported, use -DACPP_EXPERIMENTAL_LLVM=ON if you still wish to try your luck.")
+    if(${LLVM_VERSION_MAJOR} GREATER 22)
+      message(SEND_ERROR "LLVM versions greater than 22 are not yet tested/supported, use -DACPP_EXPERIMENTAL_LLVM=ON if you still wish to try your luck.")
     endif()
     if(${LLVM_VERSION_MAJOR} GREATER 17)
       # Starting from LLVM 18, releases will have LLVM_VERSION_MINOR>0
@@ -745,12 +745,12 @@ set(ACPP_ROCM_CONFIG_FILE "{
 }
 ")
 
-file(WRITE ${ACPP_BINARY_ROOT}/acpp-core.json ${ACPP_CORE_CONFIG_FILE})
+file(WRITE ${ACPP_BINARY_ROOT}/acpp-core.json "${ACPP_CORE_CONFIG_FILE}")
 if(WITH_CUDA_BACKEND)
-  file(WRITE ${ACPP_BINARY_ROOT}/acpp-cuda.json ${ACPP_CUDA_CONFIG_FILE})
+  file(WRITE ${ACPP_BINARY_ROOT}/acpp-cuda.json "${ACPP_CUDA_CONFIG_FILE}")
 endif()
 if(WITH_ROCM_BACKEND)
-  file(WRITE ${ACPP_BINARY_ROOT}/acpp-rocm.json ${ACPP_ROCM_CONFIG_FILE})
+  file(WRITE ${ACPP_BINARY_ROOT}/acpp-rocm.json "${ACPP_ROCM_CONFIG_FILE}")
 endif()
 
 message(STATUS "Numa: ${NUMA_LIBRARY}")

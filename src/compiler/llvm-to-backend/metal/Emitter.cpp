@@ -29,7 +29,12 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <llvm/Passes/PassBuilder.h>
+#if (LLVM_VERSION_MAJOR < 22) || (defined(ROCM_CLANG_VERSION_MAJOR) && (ROCM_CLANG_VERSION_MAJOR == 7) && (ROCM_CLANG_VERSION_MINOR == 2))
 #include <llvm/Passes/PassPlugin.h>
+#else
+#include <llvm/Plugins/PassPlugin.h>
+#endif
+
 
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
@@ -231,6 +236,7 @@ inline typename __pointer_type<To, From>::type __pointer_cast(From ptr) {
 uint __simd_size [[threads_per_simdgroup]];
 uint __simd_group_id [[simdgroup_index_in_threadgroup]];
 uint __simd_lane_id [[thread_index_in_simdgroup]];
+uint __simd_num_groups [[simdgroups_per_threadgroup]];
 
 uint3 __acpp_sscp_metal_group_id [[threadgroup_position_in_grid]];
 uint3 __acpp_sscp_metal_num_groups [[threadgroups_per_grid]];
@@ -277,6 +283,7 @@ bool MetalEmitter::emitFunction(Function& F, const Node& node) {
 
   bool success = emitArgStruct(F) &&
     emitSignature(F) &&
+    emitThreadgroupGlobals(F) &&
     emitDeclarations() &&
     emitNode(node, 1);
 
@@ -451,6 +458,13 @@ void MetalEmitter::emitIntrinsicHelpers() {
     if (a.w != b.w) return as_type<int>(a.w) < as_type<int>(b.w);
     return __u128_lt(a, b);
   }
+
+  inline uint4 __u128_lshr(uint4 a, uint n) {
+    for (; n >= 32; n -= 32) a = uint4(a.y, a.z, a.w, 0);
+    if (n == 0) return a;
+    return uint4((a.x >> n) | (a.y << (32 - n)), (a.y >> n) | (a.z << (32 - n)),
+                 (a.z >> n) | (a.w << (32 - n)), a.w >> n);
+  }
 )__";
 
   os << "\n";
@@ -577,6 +591,24 @@ bool MetalEmitter::emitDeclarations() {
     os << indent(1) << ty << " " << name << ";\n";
   }
   os << "\n";
+  return true;
+}
+
+// MSL allows threadgroup variables only in kernel scope. This works because all
+// functions are inlined into kernels, if not, MSL fails to compile (fix separately)
+bool MetalEmitter::emitThreadgroupGlobals(const Function& F) {
+  for (const GlobalVariable& GV : M.globals()) {
+    if (GV.getAddressSpace() != 3) {
+      continue;
+    }
+    for (const User* U : GV.users()) {
+      auto* I = dyn_cast<Instruction>(U);
+      if (I && I->getFunction() == &F) {
+        os << indent(1) << "threadgroup " << mapType(GV.getValueType()) << " " << valueName(&GV) << ";\n";
+        break;
+      }
+    }
+  }
   return true;
 }
 
@@ -881,7 +913,9 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
       const char* fmt;
     };
     CastEntry table[] = {
-      // trunc i128 -> i32
+      // trunc i128 -> i8, i16, i32
+      {"uint4", "uchar",  "(uchar){src}.x"},
+      {"uint4", "ushort", "(ushort){src}.x"},
       {"uint4", "uint",  "{src}.x"},
       // trunc i128 -> i64
       {"uint4", "ulong", "as_type<ulong>({src}.xy)"},
@@ -949,6 +983,8 @@ bool MetalEmitter::emitCastInstruction(const CastInst* CI, const std::string& na
     os << indent(level) << name << " = (" << destSigned << ") " << src << "; // " << instToString(*CI) << "\n";
   } else if (srcType == "uint4" || destType == "uint4") {
     return emitUint4Cast();
+  } else if (isa<TruncInst>(CI) && CI->getDestTy()->isIntOrIntVectorTy(1)) {
+    os << indent(level) << name << " = (" << destType << ")(" << src << " & 1); // " << instToString(*CI) << "\n";
   } else {
     os << indent(level) << name << " = (" << destType << ") " << src << "; // " << instToString(*CI) << "\n";
   }
@@ -1002,7 +1038,10 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
       os << indent(level) << name << " = as_type<" << resultType << ">((__as_signed(" << lhs << ")) % (__as_signed(" << rhs << ")));\n";
       break;
     case Instruction::FRem:
-      os << indent(level) << name << " = fmod(" << lhs << ", " << rhs << ");\n";
+      // fast::fmod is inexact; precise::fmod has no half vector overloads
+      os << indent(level) << name << " = "
+         << (BO->getType()->getScalarType()->isFloatTy() ? "precise::" : "")
+         << "fmod(" << lhs << ", " << rhs << ");\n";
       break;
 
     case Instruction::Shl:
@@ -1062,6 +1101,8 @@ void MetalEmitter::emitBinaryOperator(const BinaryOperator* BO, const std::strin
           os << indent(level) << name << " = uint4(" << _z << "," << _w << ",0,0); // " << instToString(*BO) << "\n";
         } else if (shiftAmount == 96) {
           os << indent(level) << name << " = uint4(" << _w << ",0,0,0); // " << instToString(*BO) << "\n";
+        } else if (shiftAmount < 128) {
+          os << indent(level) << name << " = __u128_lshr(" << lhs << ", " << shiftAmount << "); // " << instToString(*BO) << "\n";
         } else {
           errorMsg = "ERROR: Unsupported uint4 logical right shift amount: " + rhs;
         }

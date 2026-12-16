@@ -107,6 +107,11 @@ jobs:
         cd ${GITHUB_WORKSPACE}/build/tests-sscp
         ACPP_VISIBILITY_MASK="vk" ./sycl_tests
 
+    - name: run runtime tests
+      run: |
+        cd ${GITHUB_WORKSPACE}/build/tests-sscp
+        ACPP_VISIBILITY_MASK="vk" ./rt_tests
+
     - name: run lit SSCP tests
       run: |
         cd ${GITHUB_WORKSPACE}/build/tests-sscp

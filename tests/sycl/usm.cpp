@@ -9,6 +9,7 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include <algorithm>
 #include <exception>
 #include <vector>
 
@@ -524,6 +525,163 @@ BOOST_AUTO_TEST_CASE(memset) {
 
   sycl::free(mem, q);
 }
+
+BOOST_AUTO_TEST_CASE(memset_device_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t test_size = 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+  for (std::size_t i = 0; i < test_size; ++i)
+    initial_data[i] = static_cast<unsigned char>(0x40 + i);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } test_cases[] = {{4, 1, 0x5a},
+                    {4, 2, 0xa5},
+                    {4, 3, 0x12a5},
+                    {4, 12, 0x12a5},
+                    {8, 7, -2},
+                    {8, 12, -2},
+                    {1, 4, 0x5a},
+                    {2, 8, 0x12a5},
+                    {3, 5, -2},
+                    {4, 0, 0xa5},
+                    {3, 0, 0x5a}};
+
+  auto check_range = [&](std::size_t offset, std::size_t num_bytes, int value) {
+    BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                 << ", value=" << value) {
+      q.memcpy(mem, initial_data.data(), test_size);
+      q.memset(mem + offset, value, num_bytes);
+      q.memcpy(host_mem.data(), mem, test_size);
+      q.wait_and_throw();
+
+      for (std::size_t i = 0; i < test_size; ++i) {
+        const unsigned char expected =
+            i >= offset && i < offset + num_bytes
+                ? static_cast<unsigned char>(value)
+                : initial_data[i];
+        BOOST_TEST_CONTEXT("byte=" << i) {
+          BOOST_TEST(host_mem[i] == expected);
+        }
+      }
+    }
+  };
+
+  for (const auto &test : test_cases)
+    check_range(test.offset, test.num_bytes, test.value);
+
+  // Include zero length, ranges shorter than the alignment prefix, and ranges
+  // crossing a word boundary without containing an aligned word.
+  for (std::size_t offset = 4; offset < 8; ++offset)
+    for (std::size_t num_bytes = 0; num_bytes <= 8; ++num_bytes)
+      check_range(offset, num_bytes, 0x5a);
+
+  sycl::free(mem, q);
+}
+
+static void check_memset_result(const std::vector<unsigned char> &actual,
+                                const std::vector<unsigned char> &expected) {
+  BOOST_REQUIRE_EQUAL(actual.size(), expected.size());
+  const auto [got, want] =
+      std::mismatch(actual.begin(), actual.end(), expected.begin());
+  if (got != actual.end()) {
+    BOOST_ERROR("byte=" << (got - actual.begin())
+                        << ", expected=" << static_cast<unsigned>(*want)
+                        << ", got=" << static_cast<unsigned>(*got));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_large_byte_ranges) {
+  sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected(test_size);
+  std::vector<unsigned char> host_mem(test_size);
+
+  for (std::size_t offset = 4; offset < 8; ++offset) {
+    for (std::size_t remainder = 0; remainder < 4; ++remainder) {
+      const std::size_t num_bytes = large_size + remainder;
+      for (int value : {0x5a, 0x12a5, -2}) {
+        BOOST_TEST_CONTEXT("offset=" << offset << ", size=" << num_bytes
+                                     << ", value=" << value) {
+          expected = initial_data;
+          std::fill_n(expected.begin() + offset, num_bytes,
+                      static_cast<unsigned char>(value));
+
+          q.memcpy(mem, initial_data.data(), test_size);
+          q.memset(mem + offset, value, num_bytes);
+          q.memcpy(host_mem.data(), mem, test_size);
+          q.wait_and_throw();
+
+          check_memset_result(host_mem, expected);
+        }
+      }
+    }
+  }
+
+  sycl::free(mem, q);
+}
+
+BOOST_AUTO_TEST_CASE(memset_device_dependencies) {
+  sycl::queue q;
+  if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+    return;
+
+  constexpr std::size_t large_size = 1024 * 1024;
+  constexpr std::size_t test_size = large_size + 64;
+  unsigned char *mem =
+      sycl::aligned_alloc_device<unsigned char>(4, test_size, q);
+  BOOST_REQUIRE(mem != nullptr);
+
+  std::vector<unsigned char> initial_data(test_size, 0x81);
+  std::vector<unsigned char> expected = initial_data;
+  std::vector<unsigned char> host_mem(test_size);
+  auto dependency = q.memcpy(mem, initial_data.data(), test_size);
+
+  const struct {
+    std::size_t offset;
+    std::size_t num_bytes;
+    int value;
+  } operations[] = {{4, 24, 0x12a5},
+                    {5, 11, 0x3c},
+                    {7, 8, -2},
+                    {12, 7, 0x6b},
+                    {33, large_size + 2, 0x12a5},
+                    {34, large_size - 4, -2},
+                    {35, large_size - 10, 0x6b}};
+
+  // Overlap fills without host waits; every pattern survives in the final data.
+  // The large ranges retain bytes from each operation's prefix, middle and suffix.
+  for (const auto &op : operations) {
+    dependency = q.memset(mem + op.offset, op.value, op.num_bytes, dependency);
+    std::fill_n(expected.begin() + op.offset, op.num_bytes,
+                static_cast<unsigned char>(op.value));
+  }
+  q.memcpy(host_mem.data(), mem, test_size, dependency).wait_and_throw();
+
+  check_memset_result(host_mem, expected);
+
+  sycl::free(mem, q);
+}
+
 BOOST_AUTO_TEST_CASE(prefetch) {
   sycl::queue q{sycl::property_list{sycl::property::queue::in_order{}}};
   if (!q.get_device().has(sycl::aspect::usm_shared_allocations))

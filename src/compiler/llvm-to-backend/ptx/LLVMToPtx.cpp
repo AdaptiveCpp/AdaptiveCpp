@@ -26,6 +26,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
@@ -94,6 +95,12 @@ LLVMToPtxTranslator::LLVMToPtxTranslator(const std::vector<std::string> &KN)
       KernelNames{KN} {}
 
 bool LLVMToPtxTranslator::toBackendFlavor(llvm::Module &M, PassHandler& PH) {
+  // Simplify math intrinsics (e.g. pow(x, small_int)) before setting PTX
+  // DataLayout and before replaceLLVMIntrinsicsWithAcppBuiltins remaps them.
+  auto IC = llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass());
+  IC.run(M, *PH.ModuleAnalysisManager);
+  PH.ModuleAnalysisManager->clear();
+
   std::string Triple = "nvptx64-nvidia-cuda";
 
 #if LLVM_VERSION_MAJOR > 21

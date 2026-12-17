@@ -22,6 +22,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/ADT/SmallSet.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/IR/Type.h>
@@ -406,6 +407,24 @@ ACPP_DEFAULT_VISIBILITY int executeAndWait(
     llvm::ArrayRef<llvm::Optional<llvm::StringRef>> Redirects = {});
 #endif
 
+// Backends expand constant-exponent llvm.powi to fmul chains, but cannot select
+// non-constant exponents; remap dynamic-exponent llvm.powi calls to __acpp_sscp_pown_*.
+inline void replaceDynamicPowiWithAcppBuiltins(llvm::Module& M) {
+  for (auto [Src, Dst] : {std::pair{"llvm.powi.f32.i32", "__acpp_sscp_pown_f32"},
+                          std::pair{"llvm.powi.f64.i32", "__acpp_sscp_pown_f64"}}) {
+    auto* F = M.getFunction(Src);
+    if (!F)
+      continue;
+    for (llvm::User* U : llvm::make_early_inc_range(F->users())) {
+      auto* CI = llvm::dyn_cast<llvm::CallInst>(U);
+      if (CI && CI->arg_size() == 2 && !llvm::isa<llvm::ConstantInt>(CI->getArgOperand(1)))
+        CI->setCalledFunction(M.getOrInsertFunction(Dst, F->getFunctionType()));
+    }
+    if (F->use_empty())
+      F->eraseFromParent();
+  }
+}
+
 // Some backends do not correctly lower LLVM intrinsics;
 // this function replaces them with acpp builtins.
 // This should be done before linking in AdaptiveCpp builtin
@@ -416,6 +435,10 @@ inline void replaceLLVMIntrinsicsWithAcppBuiltins(
   
   for(auto& RM : IntrinsicReplacementMap) {
     if(auto* F = M.getFunction(RM[0])) {
+      if(F->use_empty()) {
+        F->eraseFromParent();
+        continue;
+      }
       llvm::Function* Replacement = M.getFunction(RM[1]);
 
       if(!Replacement) {
@@ -424,12 +447,15 @@ inline void replaceLLVMIntrinsicsWithAcppBuiltins(
       }
       if(F->getFunctionType() == Replacement->getFunctionType()) {
         F->replaceAllUsesWith(Replacement);
+        F->eraseFromParent();
       }
     }
   }
 }
 
 inline void replaceLLVMIntrinsicsWithAcppBuiltins(llvm::Module& M) {
+  replaceDynamicPowiWithAcppBuiltins(M);
+
   using IntrinsicMapping = std::array<const char*, 2>;
   static constexpr std::array IntrinsicReplacementMap = {
     IntrinsicMapping{"llvm.pow.f32", "__acpp_sscp_pow_f32"},

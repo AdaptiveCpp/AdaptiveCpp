@@ -28,6 +28,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
@@ -268,7 +269,12 @@ LLVMToAmdgpuTranslator::LLVMToAmdgpuTranslator(const std::vector<std::string> &K
       KernelNames{KN} {}
 
 bool LLVMToAmdgpuTranslator::toBackendFlavor(llvm::Module &M, PassHandler& PH) {
-  
+  // Simplify math intrinsics (e.g. pow(x, small_int)) before setting AMDGPU
+  // DataLayout/AS and before replaceLLVMIntrinsicsWithAcppBuiltins remaps them.
+  auto IC = llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass());
+  IC.run(M, *PH.ModuleAnalysisManager);
+  PH.ModuleAnalysisManager->clear();
+
 #if LLVM_VERSION_MAJOR > 20
   M.setTargetTriple(llvm::Triple(TargetTriple));
 #else

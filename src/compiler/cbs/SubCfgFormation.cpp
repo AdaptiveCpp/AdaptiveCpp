@@ -26,6 +26,7 @@
 #include <llvm/Analysis/DominanceFrontier.h>
 #include <llvm/Analysis/IteratedDominanceFrontier.h>
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constant.h>
@@ -664,9 +665,13 @@ void SubCFG::removeDeadPhiBlocks(llvm::SmallVector<llvm::BasicBlock *, 8> &Block
   }
 }
 
-// check if a contiguous value can be tracked back to only uniform values and the wi-loop indvar
-// currently cannot track back the value through PHI nodes.
-bool dontArrayifyContiguousValues(
+// recompute at most this many instructions per value
+constexpr std::size_t MaxRecomputedInsts = 10;
+
+// check if a value used in other subcfgs can be recomputed there by at most MaxRecomputedInsts
+// instructions (no memory access, no PHI, safe to speculate), stop on uniform values (stored once).
+// A stored uniform value is always the one the value was computed from, also in loops.
+bool recomputeInsteadOfArrayify(
     llvm::Instruction &I,
     llvm::DenseMap<llvm::Instruction *, llvm::AllocaInst *> &BaseInstAllocaMap,
     llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *, 8>>
@@ -677,34 +682,37 @@ bool dontArrayifyContiguousValues(
   if (VecInfo.isPinned(I))
     return true;
 
-  llvm::SmallVector<llvm::Instruction *, 4> WL;
+  llvm::SmallVector<llvm::Instruction *, 8> WL{&I};
   llvm::SmallPtrSet<llvm::Instruction *, 8> UniformValues;
-  llvm::SmallVector<llvm::Instruction *, 8> ContiguousInsts;
-  llvm::SmallPtrSet<llvm::Value *, 8> LookedAt;
-  HIPSYCL_DEBUG_INFO << "[SubCFG] Cont value? " << I << " IndVar: " << *IndVar << "\n";
-  WL.push_back(&I);
+  llvm::SmallVector<llvm::Instruction *, 8> InstsToRecompute; // I's operands, I excluded
+  llvm::SmallPtrSet<llvm::Value *, 16> LookedAt{&I};
+  std::size_t NumInsts = 0;
+  HIPSYCL_DEBUG_INFO << "[SubCFG] Recompute value? " << I << " IndVar: " << *IndVar << "\n";
   while (!WL.empty()) {
-    auto *WLValue = WL.pop_back_val();
-    if (auto *WLI = llvm::dyn_cast<llvm::Instruction>(WLValue))
-      for (auto *V : WLI->operand_values()) {
-        HIPSYCL_DEBUG_INFO << "[SubCFG] Considering: " << *V << "\n";
+    auto *WLI = WL.pop_back_val();
+    if (llvm::isa<llvm::PHINode>(WLI) || WLI->mayReadOrWriteMemory() ||
+        !llvm::isSafeToSpeculativelyExecute(WLI) || ++NumInsts > MaxRecomputedInsts)
+      return false;
+    if (WLI != &I)
+      InstsToRecompute.push_back(WLI);
 
-        if (V == IndVar || VecInfo.isPinned(*V) || llvm::isa<llvm::Constant>(V))
-          continue;
-        // todo: fix PHIs
-        if (LookedAt.contains(V))
-          return false;
-        LookedAt.insert(V);
-
-        // collect cont and uniform source values
-        if (auto *OpI = llvm::dyn_cast<llvm::Instruction>(V)) {
-          if (VecInfo.getVectorShape(*OpI).isContiguousOrStrided()) {
-            WL.push_back(OpI);
-            ContiguousInsts.push_back(OpI);
-          } else if (!UniformValues.contains(OpI))
-            UniformValues.insert(OpI);
-        }
-      }
+    for (auto *V : WLI->operand_values()) {
+      if (V == IndVar || VecInfo.isPinned(*V) || llvm::isa<llvm::Constant>(V) ||
+          llvm::isa<llvm::Argument>(V))
+        continue;
+      auto *OpI = llvm::dyn_cast<llvm::Instruction>(V);
+      if (!OpI)
+        return false;
+      if (!LookedAt.insert(OpI).second)
+        continue;
+      // the entry block is outside of the wi-loops and dominates all subcfgs: use the value as is
+      if (OpI->getParent()->isEntryBlock())
+        continue;
+      if (VecInfo.getVectorShape(*OpI).isUniform())
+        UniformValues.insert(OpI);
+      else
+        WL.push_back(OpI);
+    }
   }
   for (auto *UI : UniformValues) {
     HIPSYCL_DEBUG_INFO << "[SubCFG] UniValue to store: " << *UI << "\n";
@@ -716,7 +724,7 @@ bool dontArrayifyContiguousValues(
     BaseInstAllocaMap.insert({UI, Alloca});
     VecInfo.setVectorShape(*Alloca, hipsycl::compiler::VectorShape::uni());
   }
-  ContInstReplicaMap.insert({&I, ContiguousInsts});
+  ContInstReplicaMap.insert({&I, InstsToRecompute});
   return true;
 }
 
@@ -771,14 +779,12 @@ void SubCFG::arrayifyMultiSubCfgValues(
           continue;
         }
 #endif
-        // if contiguous, and can be recalculated, don't arrayify but store
+        // if it can be recalculated, don't arrayify but store
         // uniform values and insts required for recalculation
-        if (Shape.isContiguousOrStrided()) {
-          if (dontArrayifyContiguousValues(I, BaseInstAllocaMap, ContInstReplicaMap, AllocaIP,
-                                           ReqdArrayElements, ContIdx_, VecInfo)) {
-            HIPSYCL_DEBUG_INFO << "[SubCFG] Not arrayifying " << I << "\n";
-            continue;
-          }
+        if (recomputeInsteadOfArrayify(I, BaseInstAllocaMap, ContInstReplicaMap, AllocaIP,
+                                       ReqdArrayElements, ContIdx_, VecInfo)) {
+          HIPSYCL_DEBUG_INFO << "[SubCFG] Not arrayifying " << I << "\n";
+          continue;
         }
         // create wide alloca and store the value
         auto *Alloca = utils::arrayifyInstruction(AllocaIP, &I, ContIdx_, ReqdArrayElements);

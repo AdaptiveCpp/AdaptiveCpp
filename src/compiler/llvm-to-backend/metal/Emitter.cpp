@@ -1382,6 +1382,9 @@ std::string MetalEmitter::emitExpr(const Value* V) {
     if (CI->getBitWidth() == 64) {
       hex << "l";
     }
+    else if (CI->getBitWidth() < 32) {
+      return "((" + mapType(CI->getType()) + ")" + hex.str() + ")";
+    }
     return hex.str();
   }
 

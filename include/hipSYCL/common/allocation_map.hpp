@@ -95,7 +95,8 @@ public:
   using bit_tree_t = allocation_map_bit_tree_config<UntypedAllocatorT>;
 
   static_assert(sizeof(void*) == 8, "Unsupported pointer size");
-  static_assert(std::is_trivial_v<UserPayload>, "UserPayload must be trivial type");
+  static_assert(std::is_trivially_copyable_v<UserPayload>,
+                "UserPayload must be trivially copyable type");
 
   allocation_map()
   : _num_in_progress_operations{0} {}

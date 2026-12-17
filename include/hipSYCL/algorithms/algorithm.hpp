@@ -329,7 +329,7 @@ sycl::event fill(sycl::queue &q, ForwardIt first, ForwardIt last,
                         });
   };
 
-  if constexpr (std::is_trivial_v<value_type> &&
+  if constexpr (std::is_trivial<value_type>::value &&
                 std::is_same_v<value_type, T> &&
                 util::is_contiguous<ForwardIt>()) {
     unsigned char equal_byte;

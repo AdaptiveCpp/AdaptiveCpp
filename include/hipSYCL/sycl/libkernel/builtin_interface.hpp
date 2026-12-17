@@ -732,7 +732,7 @@ HIPSYCL_BUILTIN bool __acpp_all(const marray<bool, N>& x) noexcept
 }
 
 template<class T>
-HIPSYCL_BUILTIN int __acpp_all(T x) noexcept
+HIPSYCL_BUILTIN int __acpp_all(const T& x) noexcept
 {
     bool all_msb_set = true;
     for (std::size_t i = 0; i < T::size(); ++i) {
@@ -756,7 +756,7 @@ HIPSYCL_BUILTIN bool __acpp_any(const marray<bool, N>& x) noexcept
 }
 
 template<class T>
-HIPSYCL_BUILTIN int __acpp_any(T x) noexcept
+HIPSYCL_BUILTIN int __acpp_any(const T& x) noexcept
 {
     bool no_msb_set = true;
     for (std::size_t i = 0; i < T::size(); ++i) {

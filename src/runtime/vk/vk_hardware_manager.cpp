@@ -553,6 +553,19 @@ vk_hardware_context::get_property(device_uint_list_property prop) const {
     }
     return sizes;
   }
+  case device_uint_list_property::atomic_memory_order_capabilities:
+  case device_uint_list_property::atomic_fence_order_capabilities:
+    return make_capability_list(
+        {sycl::memory_order::relaxed, sycl::memory_order::acquire,
+         sycl::memory_order::release, sycl::memory_order::acq_rel});
+  case device_uint_list_property::atomic_memory_scope_capabilities:
+    return make_capability_list({sycl::memory_scope::sub_group,
+                                 sycl::memory_scope::work_group,
+                                 sycl::memory_scope::device});
+  case device_uint_list_property::atomic_fence_scope_capabilities:
+    return make_capability_list({sycl::memory_scope::work_item,
+                                 sycl::memory_scope::sub_group,
+                                 sycl::memory_scope::work_group});
   }
 
   assert(false && "Invalid device property");

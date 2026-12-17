@@ -5,6 +5,9 @@
 // RUN: %acpp %s -o %t --acpp-targets=generic -g
 // RUN: %t | FileCheck %s
 
+// MoltenVK fails to compile the generated shader
+// UNSUPPORTED: system-darwin && vk
+
 #include <iostream>
 #include <array>
 

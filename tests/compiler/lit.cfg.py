@@ -25,6 +25,11 @@ if "ACPP_DEBUG_LEVEL" in os.environ:
 if "ACPP_HCF_DUMP_DIRECTORY" in os.environ:
   config.environment["ACPP_HCF_DUMP_DIRECTORY"] = os.environ["ACPP_HCF_DUMP_DIRECTORY"]
 
+for var in ["DYLD_LIBRARY_PATH", "VULKAN_SDK", "VK_ICD_FILENAMES",
+            "VK_DRIVER_FILES", "VK_ADD_LAYER_PATH"]:
+  if var in os.environ:
+    config.environment[var] = os.environ[var]
+
 if "ACPP_VISIBILITY_MASK" in os.environ:
   mask = os.environ["ACPP_VISIBILITY_MASK"]
   config.environment["ACPP_VISIBILITY_MASK"] = mask

@@ -36,30 +36,35 @@ extern "C" hipError_t __hipPushCallConfiguration(dim3 gridDim, dim3 blockDim,
 #endif // __CUDA__
 
 #ifdef __CUDA__
-static inline void __acpp_push_kernel_call(dim3 grid, dim3 block, size_t shared, cudaStream_t stream)
+static inline bool __acpp_push_kernel_call(dim3 grid, dim3 block, size_t shared, cudaStream_t stream)
 {
-  __cudaPushCallConfiguration(grid, block, shared, stream);
+  return __cudaPushCallConfiguration(grid, block, shared, stream) == 0;
 }
 
 #define __acpp_launch_integrated_kernel(f, grid, block, shared_mem, stream, \
                                            ...)                                \
-  __acpp_push_kernel_call(grid, block, shared_mem,                          \
-                             static_cast<CUstream_st *>(stream));              \
-  f(__VA_ARGS__);
+  do {                                                                         \
+    if (__acpp_push_kernel_call(grid, block, shared_mem,                       \
+                                static_cast<CUstream_st *>(stream))) {         \
+      f(__VA_ARGS__);                                                          \
+    }                                                                          \
+  } while (0);
 
 #else
 
-static inline void __acpp_push_kernel_call(dim3 grid, dim3 block, size_t shared, hipStream_t stream)
+static inline bool __acpp_push_kernel_call(dim3 grid, dim3 block, size_t shared, hipStream_t stream)
 {
-  hipError_t err = __hipPushCallConfiguration(grid, block, shared, stream);
-  assert(err == hipSuccess);
+  return __hipPushCallConfiguration(grid, block, shared, stream) == hipSuccess;
 }
 
 #define __acpp_launch_integrated_kernel(f, grid, block, shared_mem, stream, \
                                            ...)                                \
-  __acpp_push_kernel_call(grid, block, shared_mem,                          \
-                             static_cast<hipStream_t>(stream));                \
-  f(__VA_ARGS__);
+  do {                                                                         \
+    if (__acpp_push_kernel_call(grid, block, shared_mem,                       \
+                                static_cast<hipStream_t>(stream))) {           \
+      f(__VA_ARGS__);                                                          \
+    }                                                                          \
+  } while (0);
 
 #endif
   

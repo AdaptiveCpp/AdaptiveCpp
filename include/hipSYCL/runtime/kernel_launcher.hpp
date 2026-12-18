@@ -125,8 +125,16 @@ public:
   /// submit native work directly. Backends that batch native submissions
   /// need to know this to preserve ordering.
   bool is_custom_operation() const {
-    return static_cast<bool>(_static_data.custom_op)
-           || _static_data.type == rt::kernel_type::custom;
+    if (static_cast<bool>(_static_data.custom_op) ||
+        _static_data.type == rt::kernel_type::custom) {
+      return true;
+    }
+    for (const auto& backend_launcher : _kernels) {
+      if (backend_launcher->get_kernel_type() == rt::kernel_type::custom) {
+        return true;
+      }
+    }
+    return false;
   }
 
   const kernel_configuration& get_kernel_configuration() const {

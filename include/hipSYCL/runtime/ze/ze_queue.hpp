@@ -85,6 +85,7 @@ private:
   get_enqueued_event_handles() const;
 
   void register_submitted_op(std::shared_ptr<dag_node_event> evt);
+  void retire_completed_wait_batches();
 
   std::shared_ptr<dag_node_event> create_event();
 

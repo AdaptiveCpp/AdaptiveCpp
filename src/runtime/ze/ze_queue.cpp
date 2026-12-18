@@ -367,8 +367,12 @@ result ze_queue::wait() {
     std::lock_guard<std::mutex> lock{_mutex};
     _last_event = _last_submitted_op_event;
   }
-  if(_last_event)
+  if(_last_event) {
     _last_event->wait();
+    // Another submission may have extended the last batch while we waited.
+    std::lock_guard<std::mutex> lock{_mutex};
+    retire_completed_wait_batches();
+  }
   return make_success();
 }
 
@@ -416,6 +420,8 @@ result ze_queue::query_status(inorder_queue_status &status) {
   std::lock_guard<std::mutex> lock{_mutex};
   status = inorder_queue_status{!_last_submitted_op_event ||
                                 _last_submitted_op_event->is_complete()};
+  if(status.is_complete())
+    _wait_batches.clear();
   return make_success();
 }
 
@@ -447,13 +453,18 @@ ze_queue::get_enqueued_event_handles() const {
   return evts;
 }
 
+void ze_queue::retire_completed_wait_batches() {
+  while(!_wait_batches.empty() &&
+        _wait_batches.front().completion->is_complete())
+    _wait_batches.pop_front();
+}
+
 void ze_queue::register_submitted_op(std::shared_ptr<dag_node_event> evt) {
   // Level Zero borrows the wait handles until the consuming command completes.
   // Retire them in submission order without polling the driver on every command.
   constexpr std::size_t batch_size = 64;
   if(_wait_batches.empty() || _wait_batches.back().events.size() >= batch_size) {
-    while(!_wait_batches.empty() && _wait_batches.front().completion->is_complete())
-      _wait_batches.pop_front();
+    retire_completed_wait_batches();
     _wait_batches.emplace_back();
     _wait_batches.back().events.reserve(batch_size);
   }

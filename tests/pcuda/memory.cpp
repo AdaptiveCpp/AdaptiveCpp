@@ -9,6 +9,7 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include <memory>
 #include <vector>
 #include <pcuda.hpp>
 #include <sycl/sycl.hpp>
@@ -229,7 +230,14 @@ BOOST_AUTO_TEST_CASE(MemsetZeroSize) {
     BOOST_CHECK(output == input);
   }
 
+  // Both streams have advanced past done. Level Zero should release its wait
+  // handles on synchronization, without requiring another submission.
+  std::weak_ptr done_event{done->get_event_shared_ptr()};
   BOOST_CHECK(pcudaEventDestroy(done) == pcudaSuccess);
+  if(sycl::AdaptiveCpp_pcuda::get_pcuda_device().get_backend() ==
+     sycl::backend::level_zero)
+    BOOST_CHECK(done_event.expired());
+
   BOOST_CHECK(pcudaEventDestroy(ready) == pcudaSuccess);
   BOOST_CHECK(pcudaStreamDestroy(consumer) == pcudaSuccess);
   BOOST_CHECK(pcudaStreamDestroy(producer) == pcudaSuccess);

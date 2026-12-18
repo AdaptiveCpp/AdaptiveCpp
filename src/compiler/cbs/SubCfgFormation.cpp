@@ -728,6 +728,7 @@ void SubCFG::arrayifyMultiSubCfgValues(
         &ContInstReplicaMap,
     llvm::ArrayRef<SubCFG> SubCFGs, llvm::Instruction *AllocaIP, llvm::Value *ReqdArrayElements,
     VectorizationInfo &VecInfo) {
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> ThisCFGBlocks{Blocks_.begin(), Blocks_.end()};
   llvm::SmallPtrSet<llvm::BasicBlock *, 16> OtherCFGBlocks;
   for (auto &Cfg : SubCFGs) {
     if (&Cfg != this)
@@ -741,10 +742,12 @@ void SubCFG::arrayifyMultiSubCfgValues(
       if (InstAllocaMap.lookup(&I))
         continue;
       // if any use is in another subcfg
-      if (utils::anyOfUsers<llvm::Instruction>(&I, [&OtherCFGBlocks, &I](auto *UI) {
-            return (UI->getParent() != I.getParent() ||
-                    UI->getParent() == I.getParent() && UI->comesBefore(&I)) &&
-                   OtherCFGBlocks.contains(UI->getParent());
+      if (llvm::any_of(I.uses(), [&ThisCFGBlocks, &OtherCFGBlocks, &I](llvm::Use &U) {
+            auto *UI = llvm::cast<llvm::Instruction>(U.getUser());
+            auto *PN = llvm::dyn_cast<llvm::PHINode>(UI);
+            auto *UseBB = PN ? PN->getIncomingBlock(U) : UI->getParent();
+            return (UseBB != I.getParent() && OtherCFGBlocks.contains(UseBB)) ||
+                   !ThisCFGBlocks.contains(UseBB);
           })) {
         // load from an alloca, just widen alloca
         if (auto *LInst = llvm::dyn_cast<llvm::LoadInst>(&I))

@@ -77,6 +77,11 @@ public:
 
   virtual ~inorder_queue(){}
 
+  /// Submit no work, but preserve stream ordering. Queues that defer waits
+  /// until the next submission must make them visible to subsequent commands,
+  /// events and synchronization without waiting on the host.
+  virtual result submit_noop() { return make_success(); }
+
   using kernel_launch_complete_callback_t =
       std::function<void(std::string_view, const code_object *)>;
   void set_kernel_launch_callback(kernel_launch_complete_callback_t cb) {

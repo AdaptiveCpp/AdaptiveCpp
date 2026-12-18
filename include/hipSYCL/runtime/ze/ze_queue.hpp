@@ -11,6 +11,7 @@
 #ifndef HIPSYCL_ZE_QUEUE_HPP
 #define HIPSYCL_ZE_QUEUE_HPP
 
+#include <deque>
 #include <future>
 #include <mutex>
 #include <level_zero/ze_api.h>
@@ -46,6 +47,7 @@ public:
   virtual result submit_kernel(kernel_operation&, const dag_node_ptr&) override;
   virtual result submit_prefetch(prefetch_operation &, const dag_node_ptr&) override;
   virtual result submit_memset(memset_operation&, const dag_node_ptr&) override;
+  virtual result submit_noop() override;
   
   /// Causes the queue to wait until an event on another queue has occured.
   /// the other queue must be from the same backend
@@ -94,6 +96,12 @@ private:
 
   std::shared_ptr<dag_node_event> _last_submitted_op_event;
   std::vector<std::shared_ptr<dag_node_event>> _enqueued_synchronization_ops;
+
+  struct wait_batch {
+    std::shared_ptr<dag_node_event> completion;
+    std::vector<std::shared_ptr<dag_node_event>> events;
+  };
+  std::deque<wait_batch> _wait_batches;
 
   std::vector<std::future<void>> _external_waits;
 

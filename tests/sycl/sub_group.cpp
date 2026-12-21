@@ -15,7 +15,65 @@
 
 BOOST_FIXTURE_TEST_SUITE(sub_group_tests, reset_device_fixture)
 
+BOOST_AUTO_TEST_CASE(incomplete_subgroup) {
+  namespace s = sycl;
+  s::queue q;
 
+  const auto dev = q.get_device();
+  const auto sg_sizes = dev.get_info<s::info::device::sub_group_sizes>();
+  BOOST_TEST_REQUIRE(!sg_sizes.empty());
+
+  const size_t WG = 97; // Is not divisible by 2^n
+
+  auto* res = s::malloc_device<size_t>(WG, q);
+  q.parallel_for(s::nd_range<1>(WG, WG), [=](s::nd_item<1> it) {
+      res[it.get_local_linear_id()] = it.get_sub_group().get_local_linear_range();
+  }).wait();
+
+  std::vector<size_t> data(WG);
+  q.memcpy(data.data(), res, WG * sizeof(size_t)).wait();
+
+  size_t SG = 0;
+  for (size_t i = 0; i < WG; ++i) SG = std::max(SG, data[i]);
+
+  size_t remain = WG % SG;
+  size_t cntSG = 0, cntR = 0, cntOther = 0;
+
+  for (size_t i = 0; i < WG; ++i) {
+    if (data[i] == SG) ++cntSG;
+    else if(data[i] == remain) ++cntR;
+    else ++cntOther;
+  }
+
+  BOOST_TEST(cntOther == 0);
+  BOOST_TEST(cntSG == WG - remain);
+  BOOST_CHECK_EQUAL(cntR, remain);
+
+  s::free(res, q);
+}
+
+BOOST_AUTO_TEST_CASE(num_subgroups) {
+  namespace s = sycl;
+  s::queue q;
+
+  const size_t WG = 97; // The last sub-group is incomplete
+
+  auto* res = s::malloc_device<size_t>(2 * WG, q);
+  q.parallel_for(s::nd_range<1>(WG, WG), [=](s::nd_item<1> it) {
+    auto sg = it.get_sub_group();
+    res[it.get_local_linear_id()] = sg.get_group_linear_id();
+    res[WG + it.get_local_linear_id()] = sg.get_group_linear_range();
+  }).wait();
+
+  std::vector<size_t> data(2 * WG);
+  q.memcpy(data.data(), res, 2 * WG * sizeof(size_t)).wait();
+
+  size_t max_id = *std::max_element(data.begin(), data.begin() + WG);
+  for (size_t i = 0; i < WG; ++i)
+    BOOST_CHECK_EQUAL(data[WG + i], max_id + 1);
+
+  s::free(res, q);
+}
 
 BOOST_AUTO_TEST_CASE(sub_group) {
   namespace s = sycl;

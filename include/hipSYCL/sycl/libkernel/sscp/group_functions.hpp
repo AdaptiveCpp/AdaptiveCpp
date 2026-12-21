@@ -53,6 +53,23 @@ Tout maybe_bit_cast(Tin x) {
   }
 }
 
+template <class T, class Operation>
+HIPSYCL_FORCE_INLINE
+T apply_on_words(T x, Operation op) {
+  constexpr int words_no =
+      (sizeof(T) + sizeof(__acpp_int64) - 1) / sizeof(__acpp_int64);
+  __acpp_int64 words[words_no] = {};
+  __builtin_memcpy(words, &x, sizeof(T));
+  for(int i = 0; i < words_no; ++i)
+    words[i] = op(words[i]);
+  struct alignas(T) storage_type {
+    unsigned char bytes[sizeof(T)];
+  };
+  storage_type storage;
+  __builtin_memcpy(&storage, words, sizeof(T));
+  return __builtin_bit_cast(T, storage);
+}
+
 // barrier
 template <int Dim>
 HIPSYCL_BUILTIN void
@@ -66,6 +83,161 @@ HIPSYCL_BUILTIN
 __acpp_group_barrier(sub_group g,
                         memory_scope fence_scope = sub_group::fence_scope) {
   __acpp_sscp_sub_group_barrier(fence_scope, memory_order::seq_cst);
+}
+
+// shift_left
+template <int Dim, typename T>
+HIPSYCL_BUILTIN
+std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_left(
+    group<Dim> g, T x, typename group<Dim>::linear_id_type delta = 1) {
+
+  if constexpr(sizeof(T) == 1) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i8(
+        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 2) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i16(
+        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 4) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i32(
+        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
+  } else {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i64(
+        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
+  }
+}
+
+template <typename T>
+HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_left(
+    sub_group g, T x, typename sub_group::linear_id_type delta = 1) {
+
+  if constexpr(sizeof(T) == 1) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i8(
+        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 2) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i16(
+        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 4) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i32(
+        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
+  } else {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i64(
+        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
+  }
+}
+
+template <class Group, typename T,
+          std::enable_if_t<is_group_v<std::decay_t<Group>> &&
+                                std::is_trivially_copyable_v<T> && (sizeof(T) > 8),
+                            bool> = true>
+HIPSYCL_BUILTIN
+T __acpp_shift_group_left(Group g, T x, typename Group::linear_id_type delta = 1) {
+  return apply_on_words(x, [g, delta](__acpp_int64 word) {
+    __acpp_int64 result = __acpp_shift_group_left(g, word, delta);
+    __acpp_group_barrier(g);
+    return result;
+  });
+}
+
+template <class Group, typename T, int N,
+          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
+HIPSYCL_BUILTIN
+std::enable_if_t<(sizeof(vec<T, N>) > 8), vec<T,N>>
+__acpp_shift_group_left(Group g, vec<T,N> x, typename Group::linear_id_type delta = 1) {
+  vec<T,N> result;
+  for(int i = 0; i < N; ++i) {
+    result[i] = __acpp_shift_group_left(g, x[i], delta);
+    __acpp_group_barrier(g);
+  }
+  return result;
+}
+
+template <class Group, typename T, size_t N,
+          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
+HIPSYCL_BUILTIN
+std::enable_if_t<(sizeof(marray<T, N>) > 8), marray<T,N>>
+__acpp_shift_group_left(Group g, marray<T,N> x, typename Group::linear_id_type delta = 1) {
+  marray<T,N> result;
+  for(int i = 0; i < N; ++i) {
+    result[i] = __acpp_shift_group_left(g, x[i], delta);
+    __acpp_group_barrier(g);
+  }
+  return result;
+}
+
+// shift_right
+template <int Dim, typename T>
+HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_right(
+    group<Dim> g, T x, typename group<Dim>::linear_id_type delta = 1) {
+  if constexpr(sizeof(T) == 1) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i8(
+        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 2) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i16(
+        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 4) {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i32(
+        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
+  } else {
+    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i64(
+        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
+  }
+}
+
+template <typename T>
+HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_right(
+    sub_group g, T x, typename sub_group::linear_id_type delta = 1) {
+  if constexpr(sizeof(T) == 1) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i8(
+        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 2) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i16(
+        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
+  } else if constexpr(sizeof(T) == 4) {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i32(
+        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
+  } else {
+    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i64(
+        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
+  }
+}
+
+template <class Group, typename T,
+          std::enable_if_t<is_group_v<std::decay_t<Group>> &&
+                                std::is_trivially_copyable_v<T> && (sizeof(T) > 8),
+                            bool> = true>
+HIPSYCL_BUILTIN
+T __acpp_shift_group_right(Group g, T x, typename Group::linear_id_type delta = 1) {
+  return apply_on_words(x, [g, delta](__acpp_int64 word) {
+    __acpp_int64 result = __acpp_shift_group_right(g, word, delta);
+    __acpp_group_barrier(g);
+    return result;
+  });
+}
+
+template <class Group, typename T, int N,
+          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
+HIPSYCL_BUILTIN
+std::enable_if_t<(sizeof(vec<T, N>) > 8), vec<T,N>>
+__acpp_shift_group_right(Group g, vec<T,N> x, typename Group::linear_id_type delta = 1) {
+  vec<T,N> result;
+  for(int i = 0; i < N; ++i) {
+    result[i] = __acpp_shift_group_right(g, x[i], delta);
+    __acpp_group_barrier(g);
+  }
+  return result;
+}
+
+template <class Group, typename T, size_t N,
+          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
+HIPSYCL_BUILTIN
+std::enable_if_t<(sizeof(marray<T, N>) > 8), marray<T,N>>
+__acpp_shift_group_right(Group g, marray<T,N> x, typename Group::linear_id_type delta = 1) {
+  marray<T,N> result;
+  for(int i = 0; i < N; ++i) {
+    result[i] = __acpp_shift_group_right(g, x[i], delta);
+    __acpp_group_barrier(g);
+  }
+  return result;
 }
 
 // broadcast
@@ -123,6 +295,18 @@ __acpp_group_broadcast(sub_group g, T x, typename sub_group::linear_id_type loca
         static_cast<__acpp_int32>(local_linear_id),
         maybe_bit_cast<__acpp_int64>(x)));
   }
+}
+
+template <class Group, typename T,
+          std::enable_if_t<is_group_v<std::decay_t<Group>> &&
+                                std::is_trivially_copyable_v<T> && (sizeof(T) > 8),
+                            bool> = true>
+HIPSYCL_BUILTIN
+T __acpp_group_broadcast(Group g, T x,
+                          typename Group::linear_id_type local_linear_id = 0) {
+  return apply_on_words(x, [g, local_linear_id](__acpp_int64 word) {
+    return __acpp_group_broadcast(g, word, local_linear_id);
+  });
 }
 
 template<typename T, int N, class Group,
@@ -285,25 +469,18 @@ struct sscp_binary_operation {};
     static constexpr __acpp_sscp_algorithm_op value = SSCPOp;               \
   };
 
-HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::plus,
-                                        __acpp_sscp_algorithm_op::plus)
-HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::multiplies,
-                                        __acpp_sscp_algorithm_op::multiply)
+
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::minimum,
                                         __acpp_sscp_algorithm_op::min)
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::maximum,
                                         __acpp_sscp_algorithm_op::max)
-HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::bit_and,
-                                        __acpp_sscp_algorithm_op::bit_and)
-HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::bit_or,
-                                        __acpp_sscp_algorithm_op::bit_or)
-HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::bit_xor,
-                                        __acpp_sscp_algorithm_op::bit_xor)
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::logical_and,
                                         __acpp_sscp_algorithm_op::logical_and)
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(sycl::logical_or,
                                         __acpp_sscp_algorithm_op::logical_or)
 
+// This assumes that sycl::plus, sycl::multiplies, and so on
+// are aliases to their std equivalents.
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(std::plus,
                                         __acpp_sscp_algorithm_op::plus)
 HIPSYCL_SSCP_MAP_GROUP_BINARY_OPERATION(std::multiplies,
@@ -323,33 +500,69 @@ template <class Op>
 inline constexpr __acpp_sscp_algorithm_op sscp_binary_operation_v =
     sscp_binary_operation<Op>::value;
 
-template<class T, __acpp_sscp_algorithm_op Sscp_op>
+template<class T, __acpp_sscp_algorithm_op Sscp_op, typename Enable = void>
 struct sscp_binary_operation_identity {};
 
-#define HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(SSCPOp, Identity)               \
-  template <class T> struct sscp_binary_operation_identity<T, SSCPOp> {        \
+template <class T>
+inline constexpr bool is_sscp_floating_point_v =
+    std::is_floating_point_v<T> || std::is_same_v<T, __acpp_f16> ||
+    std::is_same_v<T, sycl::half>;
+
+#define HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(SSCPOp, Identity, enable)       \
+  template <class T>                                                           \
+  struct sscp_binary_operation_identity<T, SSCPOp, std::enable_if_t<enable>> { \
     static auto get() { return Identity; }                                     \
   };                                                                           \
   template <class T, int N>                                                    \
-  struct sscp_binary_operation_identity<vec<T, N>, SSCPOp> {                   \
+  struct sscp_binary_operation_identity<vec<T, N>, SSCPOp,                     \
+                                        std::enable_if_t<enable>> {            \
     static auto get() { return vec<T, N>{Identity}; }                          \
   };                                                                           \
   template <class T, int N>                                                    \
-  struct sscp_binary_operation_identity<marray<T, N>, SSCPOp> {                \
+  struct sscp_binary_operation_identity<marray<T, N>, SSCPOp,                  \
+                                        std::enable_if_t<enable>> {            \
     static auto get() { return marray<T, N>{Identity}; }                       \
   };
 
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::plus, T{0})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::multiply, T{1})
-// TODO This is not really correct for floating point - those should use infinity. But then, what about
-// compilation with -ffast-math?
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::min, T{std::numeric_limits<T>::max()})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::max, T{std::numeric_limits<T>::min()})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_and, ~T{0})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_or, T{0})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_xor, T{0})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::logical_and, T{1})
-HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::logical_or, T{0})
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::plus, T{},
+                                       true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::multiply, T{1},
+                                       true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::min,
+                                       T{std::numeric_limits<T>::max()},
+                                       !is_sscp_floating_point_v<T>)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::max,
+                                       T{std::numeric_limits<T>::lowest()},
+                                       !is_sscp_floating_point_v<T>)
+#if defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ == 1)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::min,
+                                       std::numeric_limits<T>::max(),
+                                       is_sscp_floating_point_v<T>)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::max,
+                                       std::numeric_limits<T>::lowest(),
+                                       is_sscp_floating_point_v<T>)
+#else
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::min,
+                                       std::numeric_limits<T>::has_infinity
+                                           ? std::numeric_limits<T>::infinity()
+                                           : std::numeric_limits<T>::max(),
+                                       is_sscp_floating_point_v<T>)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::max,
+                                       std::numeric_limits<T>::has_infinity
+                                           ? -std::numeric_limits<T>::infinity()
+                                           : std::numeric_limits<T>::lowest(),
+                                       is_sscp_floating_point_v<T>)
+#endif
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_and, ~T{},
+                                       true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_or, T{},
+                                       true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::bit_xor, T{},
+                                       true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::logical_and,
+                                       T{true}, true)
+HIPSYCL_SSCP_MAP_GROUP_BINARY_IDENTITY(__acpp_sscp_algorithm_op::logical_or,
+                                       T{false}, true)
 // ---- subgroup
 template <
     typename T, typename BinaryOperation,
@@ -716,69 +929,15 @@ HIPSYCL_BUILTIN marray<T, N> __acpp_inclusive_scan_over_group(Group g, marray<T,
 
 template <class Group, typename V, typename T, typename BinaryOperation,
           std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN T __acpp_inclusive_scan_over_group(Group g, V x, T init,
-                                                   BinaryOperation binary_op) {
+HIPSYCL_BUILTIN T __acpp_inclusive_scan_over_group(Group g, V x,
+                                                   BinaryOperation binary_op,
+                                                   T init) {
   const size_t lid = g.get_local_linear_id();
   x = lid == 0 ? binary_op(init, x) : x;
   __acpp_group_barrier(g);
   x = __acpp_inclusive_scan_over_group(g, x, binary_op);
   __acpp_group_barrier(g);
   return x;
-}
-
-template <typename Group, typename InPtr, typename OutPtr, typename T, typename BinaryOperation,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN OutPtr __acpp_joint_inclusive_scan(Group g, InPtr first, InPtr last, OutPtr result,
-                                                   BinaryOperation binary_op, T init) {
-
-  const size_t lrange = g.get_local_range().size();
-  const size_t num_elements = last - first;
-  const size_t lid = g.get_local_linear_id();
-  using value_type = std::remove_cv_t<std::remove_reference_t<decltype(*first)>>;
-
-  auto identity = sscp_binary_operation_identity<std::decay_t<value_type>,
-                                                 sscp_binary_operation_v<BinaryOperation>>::get();
-
-  if (num_elements == 0)
-    return result;
-
-  if (num_elements == 1) {
-    *result = *first;
-    return result;
-  }
-
-
-  size_t segment = 0;
-  size_t num_segments = (num_elements + lrange - 1) / lrange;
-
-  for (size_t segment = 0; segment < num_segments; segment++) {
-    size_t element_idx = segment * lrange + lid;
-    auto local_element = element_idx < num_elements ? first[element_idx] : identity;
-    value_type segment_result;
-    if (segment > 0) {
-      segment_result = __acpp_inclusive_scan_over_group(g, local_element, result[segment*lrange-1], binary_op);
-    } else {
-      segment_result = __acpp_inclusive_scan_over_group(g, local_element, init, binary_op);
-    }
-    if (element_idx < num_elements) {
-      result[element_idx] = segment_result;
-    }
-    __acpp_group_barrier(g);
-  }
-  return result;
-}
-
-template <typename Group, typename InPtr, typename OutPtr, typename BinaryOperation,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN OutPtr __acpp_joint_inclusive_scan(Group g, InPtr first, InPtr last, OutPtr result,
-                                                   BinaryOperation binary_op) {
-  using value_type = std::remove_cv_t<std::remove_reference_t<decltype(*first)>>;
-
-  auto identity = sscp_binary_operation_identity<std::decay_t<value_type>,
-                                                 sscp_binary_operation_v<BinaryOperation>>::get();
-  OutPtr updated_result = __acpp_joint_inclusive_scan(g, first, last, result, binary_op, identity);
-  __acpp_group_barrier(g);
-  return updated_result;
 }
 
 // exclusive_scan -- subgroup
@@ -844,7 +1003,7 @@ HIPSYCL_BUILTIN float __acpp_exclusive_scan_over_group(sub_group g, float x,
 }
 
 template <typename BinaryOperation>
-HIPSYCL_BUILTIN float __acpp_exclusive_scan_over_group(sub_group g, double x,
+HIPSYCL_BUILTIN double __acpp_exclusive_scan_over_group(sub_group g, double x,
                                                        BinaryOperation binary_op) {
   auto identity = sscp_binary_operation_identity<std::decay_t<double>,
                                                  sscp_binary_operation_v<BinaryOperation>>::get();
@@ -852,7 +1011,7 @@ HIPSYCL_BUILTIN float __acpp_exclusive_scan_over_group(sub_group g, double x,
                                                   identity);
 }
 
-// // exclusive scan group
+// exclusive scan -- group
 
 template <
     typename T, int Dim, typename BinaryOperation,
@@ -963,164 +1122,6 @@ HIPSYCL_BUILTIN T __acpp_exclusive_scan_over_group(Group g, V x, T init,
   }
   return x;
 }
-template <typename Group, typename InPtr, typename OutPtr, typename T, typename BinaryOperation,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN OutPtr __acpp_joint_exclusive_scan(Group g, InPtr first, InPtr last, OutPtr result,
-                                                   T init, BinaryOperation binary_op) {
-  const size_t lid = g.get_local_linear_id();
-  __acpp_joint_inclusive_scan(g, first, last - 1, result + 1, binary_op, init);
-
-  if (lid == 0) {
-    result[0] = init;
-  }
-  __acpp_group_barrier(g);
-  return result;
-}
-
-template <typename Group, typename InPtr, typename OutPtr, typename BinaryOperation,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN OutPtr __acpp_joint_exclusive_scan(Group g, InPtr first, InPtr last, OutPtr result,
-                                                   BinaryOperation binary_op) {
-  const size_t lrange = g.get_local_range().size();
-  const size_t num_elements = last - first;
-  const size_t lid = g.get_local_linear_id();
-  using value_type = std::remove_cv_t<std::remove_reference_t<decltype(*first)>>;
-  auto identity = sscp_binary_operation_identity<std::decay_t<value_type>,
-                                                 sscp_binary_operation_v<BinaryOperation>>::get();
-  OutPtr updated_result = __acpp_joint_inclusive_scan(g, first, last - 1, result + 1, binary_op, identity);
-  __acpp_group_barrier(g);
-  return updated_result;
-}
-
-// shift_left
-template <int Dim, typename T>
-HIPSYCL_BUILTIN
-std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_left(
-    group<Dim> g, T x, typename group<Dim>::linear_id_type delta = 1) {
-
-  if constexpr(sizeof(T) == 1) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i8(
-        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 2) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i16(
-        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 4) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i32(
-        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
-  } else {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shl_i64(
-        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
-  }
-}
-
-template <typename T>
-HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_left(
-    sub_group g, T x, typename sub_group::linear_id_type delta = 1) {
-
-  if constexpr(sizeof(T) == 1) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i8(
-        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 2) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i16(
-        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 4) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i32(
-        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
-  } else {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shl_i64(
-        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
-  }
-}
-
-template <class Group, typename T, int N,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN
-std::enable_if_t<(sizeof(vec<T, N>) > 8), vec<T,N>>
-__acpp_shift_group_left(Group g, vec<T,N> x, typename Group::linear_id_type delta = 1) {
-  vec<T,N> result;
-  for(int i = 0; i < N; ++i) {
-    result[i] = __acpp_shift_group_left(g, x[i], delta);
-    __acpp_group_barrier(g);
-  }
-  return result;
-}
-
-template <class Group, typename T, size_t N,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN
-std::enable_if_t<(sizeof(marray<T, N>) > 8), marray<T,N>>
-__acpp_shift_group_left(Group g, marray<T,N> x, typename Group::linear_id_type delta = 1) {
-  marray<T,N> result;
-  for(int i = 0; i < N; ++i) {
-    result[i] = __acpp_shift_group_left(g, x[i], delta);
-    __acpp_group_barrier(g);
-  }
-  return result;
-}
-
-// shift_right
-template <int Dim, typename T>
-HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_right(
-    group<Dim> g, T x, typename group<Dim>::linear_id_type delta = 1) {
-  if constexpr(sizeof(T) == 1) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i8(
-        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 2) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i16(
-        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 4) {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i32(
-        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
-  } else {
-    return maybe_bit_cast<T>(__acpp_sscp_work_group_shr_i64(
-        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
-  }
-}
-
-template <typename T>
-HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_shift_group_right(
-    sub_group g, T x, typename sub_group::linear_id_type delta = 1) {
-  if constexpr(sizeof(T) == 1) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i8(
-        maybe_bit_cast<__acpp_int8>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 2) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i16(
-        maybe_bit_cast<__acpp_int16>(x), static_cast<__acpp_uint32>(delta)));
-  } else if constexpr(sizeof(T) == 4) {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i32(
-        maybe_bit_cast<__acpp_int32>(x), static_cast<__acpp_uint32>(delta)));
-  } else {
-    return maybe_bit_cast<T>(__acpp_sscp_sub_group_shr_i64(
-        maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_uint32>(delta)));
-  }
-}
-
-
-template <class Group, typename T, int N,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN
-std::enable_if_t<(sizeof(vec<T, N>) > 8), vec<T,N>>
-__acpp_shift_group_right(Group g, vec<T,N> x, typename Group::linear_id_type delta = 1) {
-  vec<T,N> result;
-  for(int i = 0; i < N; ++i) {
-    result[i] = __acpp_shift_group_right(g, x[i], delta);
-    __acpp_group_barrier(g);
-  }
-  return result;
-}
-
-template <class Group, typename T, size_t N,
-          std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
-HIPSYCL_BUILTIN
-std::enable_if_t<(sizeof(marray<T, N>) > 8), marray<T,N>>
-__acpp_shift_group_right(Group g, marray<T,N> x, typename Group::linear_id_type delta = 1) {
-  marray<T,N> result;
-  for(int i = 0; i < N; ++i) {
-    result[i] = __acpp_shift_group_right(g, x[i], delta);
-    __acpp_group_barrier(g);
-  }
-  return result;
-}
 
 // permute_group_by_xor
 template <int Dim, typename T>
@@ -1157,6 +1158,19 @@ HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_permute_group_by_xo
     return maybe_bit_cast<T>(__acpp_sscp_sub_group_permute_i64(
         maybe_bit_cast<__acpp_int64>(x), static_cast<__acpp_int32>(mask)));
   }
+}
+
+template <class Group, typename T,
+          std::enable_if_t<is_group_v<std::decay_t<Group>> &&
+                                std::is_trivially_copyable_v<T> && (sizeof(T) > 8),
+                            bool> = true>
+HIPSYCL_BUILTIN
+T __acpp_permute_group_by_xor(Group g, T x, typename Group::linear_id_type mask) {
+  return apply_on_words(x, [g, mask](__acpp_int64 word) {
+    __acpp_int64 result = __acpp_permute_group_by_xor(g, word, mask);
+    __acpp_group_barrier(g);
+    return result;
+  });
 }
 
 template <class Group, typename T, int N,
@@ -1229,6 +1243,19 @@ HIPSYCL_BUILTIN std::enable_if_t<(sizeof(T) <= 8), T> __acpp_select_from_group(
   }
 }
 
+
+template <class Group, typename T,
+          std::enable_if_t<is_group_v<std::decay_t<Group>> &&
+                                std::is_trivially_copyable_v<T> && (sizeof(T) > 8),
+                            bool> = true>
+HIPSYCL_BUILTIN
+T __acpp_select_from_group(Group g, T x, typename Group::id_type remote_local_id) {
+  return apply_on_words(x, [g, remote_local_id](__acpp_int64 word) {
+    __acpp_int64 result = __acpp_select_from_group(g, word, remote_local_id);
+    __acpp_group_barrier(g);
+    return result;
+  });
+}
 
 template <class Group, typename T, int N,
           std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>

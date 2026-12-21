@@ -116,8 +116,8 @@ HIPSYCL_SSCP_BUILTIN double __acpp_sscp_frexp_f64(double, __acpp_int32*);
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_hypot_f32(float, float);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_hypot_f64(double, double);
 
-HIPSYCL_SSCP_BUILTIN float __acpp_sscp_ilogb_f32(float);
-HIPSYCL_SSCP_BUILTIN double __acpp_sscp_ilogb_f64(double);
+HIPSYCL_SSCP_BUILTIN __acpp_int32 __acpp_sscp_ilogb_f32(float);
+HIPSYCL_SSCP_BUILTIN __acpp_int32 __acpp_sscp_ilogb_f64(double);
 
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_ldexp_f32(float, __acpp_int32);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_ldexp_f64(double, __acpp_int32);
@@ -191,6 +191,9 @@ HIPSYCL_SSCP_BUILTIN double __acpp_sscp_rsqrt_f64(double);
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_sin_f32(float);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_sin_f64(double);
 
+HIPSYCL_SSCP_BUILTIN void __acpp_sscp_sincos_f32(float, float*, float*);
+HIPSYCL_SSCP_BUILTIN void __acpp_sscp_sincos_f64(double, double*, double*);
+
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_sinh_f32(float);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_sinh_f64(double);
 
@@ -205,6 +208,9 @@ HIPSYCL_SSCP_BUILTIN double __acpp_sscp_tan_f64(double);
 
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_tanh_f32(float);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_tanh_f64(double);
+
+HIPSYCL_SSCP_BUILTIN float __acpp_sscp_tanpi_f32(float);
+HIPSYCL_SSCP_BUILTIN double __acpp_sscp_tanpi_f64(double);
 
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_tgamma_f32(float);
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_tgamma_f64(double);

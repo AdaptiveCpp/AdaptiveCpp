@@ -290,15 +290,18 @@ getRegion(llvm::Function &F, const llvm::LoopInfo &LI, llvm::ArrayRef<llvm::Basi
 // calculate uniformity analysis
 hipsycl::compiler::VectorizationInfo
 getVectorizationInfo(llvm::Function &F, hipsycl::compiler::Region &R, llvm::LoopInfo &LI,
-                     llvm::DominatorTree &DT, llvm::PostDominatorTree &PDT, size_t Dim) {
+                     llvm::DominatorTree &DT, llvm::PostDominatorTree &PDT, size_t Dim,
+                     bool IsSscp) {
   hipsycl::compiler::VectorizationInfo VecInfo{F, R};
-  // seed varyingness
-  for (size_t D = 0; D < Dim - 1; ++D) {
+  // seed varyingness: only the local id of the innermost work-item loop (x for SSCP, the last
+  // dimension otherwise, as in createLoopsAround) steps by one from work-item to work-item. The
+  // others step once per row, so pinning them as contiguous too would make e.g. y - x or y <= x
+  // look uniform, and such values would not be kept per work-item across barriers
+  const size_t Inner = IsSscp ? 0 : Dim - 1;
+  for (size_t D = 0; D < Dim; ++D)
     VecInfo.setPinnedShape(*mergeGVLoadsInEntry(F, LocalIdGlobalNames[D]),
-                           hipsycl::compiler::VectorShape::cont());
-  }
-  VecInfo.setPinnedShape(*mergeGVLoadsInEntry(F, LocalIdGlobalNames[Dim - 1]),
-                         hipsycl::compiler::VectorShape::cont());
+                           D == Inner ? hipsycl::compiler::VectorShape::cont()
+                                      : hipsycl::compiler::VectorShape::varying());
 
   hipsycl::compiler::VectorizationAnalysis VecAna{VecInfo, LI, DT, PDT};
   VecAna.analyze();
@@ -421,6 +424,9 @@ class SubCFG {
   llvm::BasicBlock *LoadBB_;
   llvm::BasicBlock *PreHeader_;
   size_t Dim;
+  // contiguous values this subcfg also defines (a loop leads back to their block): this subcfg's
+  // copy -> the value recomputed in LoadBB_, used where the copy doesn't dominate a use
+  llvm::DenseMap<llvm::Instruction *, llvm::Instruction *> ContEntryValues_;
 
   llvm::BasicBlock *
   createExitWithID(llvm::detail::DenseMapPair<llvm::BasicBlock *, size_t> BarrierPair,
@@ -487,6 +493,12 @@ public:
       llvm::DominatorTree &DT,
       const llvm::DenseMap<llvm::Instruction *, llvm::AllocaInst *> &RemappedInstAllocaMap,
       llvm::Value *ReqdArrayElements, VectorizationInfo &VecInfo);
+  void fixValueByDominanceFrontierPHIs(
+      llvm::Instruction &I, llvm::Instruction *OPI,
+      const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &DefiningBlocks,
+      llvm::ArrayRef<llvm::Instruction *> SeedDefs,
+      llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *, 2>> &InstLoadMap,
+      llvm::IRBuilder<> &Builder, llvm::DominatorTree &DT);
 
   void print() const;
   void removeDeadPhiBlocks(llvm::SmallVector<llvm::BasicBlock *, 8> &BlocksToRemap) const;
@@ -885,6 +897,8 @@ void SubCFG::loadUniformAndRecalcContValues(
     UniVMap[I] = IClone;
     if (VMap.count(I) == 0)
       VMap[I] = IClone;
+    else if (auto *Replica = llvm::dyn_cast<llvm::Instruction>(VMap.lookup(I)))
+      ContEntryValues_[Replica] = IClone; // the subcfg defines I too: IClone is I on entry
     HIPSYCL_DEBUG_INFO << "[SubCFG] Clone cont instruction: " << *IClone << "\n";
   }
 
@@ -996,6 +1010,87 @@ llvm::Instruction *findLeastDominatingLoad(llvm::Instruction &I, llvm::Instructi
 }
 } // namespace
 
+// Makes the value \a OPI available at the use in \a I by inserting PHI nodes at the
+// iterated dominance frontier of \a DefiningBlocks, then rewrites the use in \a I to the
+// least-dominating definition.
+//
+// \a SeedDefs are the instructions already known to carry the correct value (e.g. the
+// original instruction and a load of it). Their parent blocks seed the block->value map
+// used to wire up the new PHIs' incoming values; when several seeds share a block, the
+// first one listed wins. \a DefiningBlocks is the set fed to the IDF calculator -- usually
+// the seeds' parent blocks, but kept separate so callers can use slightly different
+// conditions (e.g. a canonical load block instead of the actual load's block).
+//
+// New PHIs are appended to \a InstLoadMap[OPI] so subsequent fixups can reuse them.
+void SubCFG::fixValueByDominanceFrontierPHIs(
+    llvm::Instruction &I, llvm::Instruction *OPI,
+    const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &DefiningBlocks,
+    llvm::ArrayRef<llvm::Instruction *> SeedDefs,
+    llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *, 2>> &InstLoadMap,
+    llvm::IRBuilder<> &Builder, llvm::DominatorTree &DT) {
+  llvm::ForwardIDFCalculator IDF(DT);
+  IDF.setDefiningBlocks(DefiningBlocks);
+
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> LiveInBlocks;
+  utils::PtrSetWrapper<decltype(LiveInBlocks)> Wrapper{LiveInBlocks};
+  // The predicate below could probably be way more precise, but this is safe for now.
+  // Todo: if we only use actual live-in blocks, we could reduce the number of PHIs
+  // inserted (unnecessarily).
+  std::copy_if(NewBlocks_.begin(), NewBlocks_.end(), std::inserter(Wrapper, Wrapper.end()),
+               [&](auto *BB) { return true; });
+  IDF.setLiveInBlocks(LiveInBlocks);
+
+  llvm::SmallVector<llvm::BasicBlock *, 16> NewPhisToInsert;
+  IDF.calculate(NewPhisToInsert);
+
+  llvm::SmallDenseMap<llvm::BasicBlock *, llvm::Instruction *> BBToInst;
+  for (auto *Seed : SeedDefs)
+    BBToInst.insert({Seed->getParent(), Seed});
+
+  // create all PHIs before wiring any: an incoming value can be one of them, e.g. on a loop's
+  // backedge the PHI in the loop header itself
+  llvm::SmallVector<llvm::PHINode *, 8> NewPhis;
+  for (auto *DFB : NewPhisToInsert) {
+    assert(std::find(NewBlocks_.begin(), NewBlocks_.end(), DFB) != NewBlocks_.end() &&
+           "Should be in the subcfg");
+    HIPSYCL_DEBUG_INFO << "[SubCFG] Need PHI in block " << DFB->getName() << " for value " << *OPI
+                       << " used in " << I << "\n";
+    Builder.SetInsertPoint(DFB, DFB->getFirstInsertionPt());
+    NewPhis.push_back(
+        Builder.CreatePHI(OPI->getType(), llvm::pred_size(DFB), OPI->getName() + ".fixdom.phi"));
+    InstLoadMap[OPI].push_back(NewPhis.back());
+    BBToInst.insert({DFB, NewPhis.back()});
+  }
+
+  llvm::SmallVector<llvm::Instruction *, 4> LoadsOrPhis;
+  llvm::transform(BBToInst, std::back_inserter(LoadsOrPhis),
+                  [](auto &Pair) { return Pair.second; });
+
+  for (auto *NewPhi : NewPhis) {
+    auto *DFB = NewPhi->getParent();
+    for (auto *Pred : llvm::predecessors(DFB)) {
+      HIPSYCL_DEBUG_INFO << "  Pred: " << Pred->getName() << "\n";
+      if (BBToInst.find(Pred) != BBToInst.end()) {
+        HIPSYCL_DEBUG_INFO << "   Adding incoming " << *BBToInst[Pred] << " from " << Pred->getName()
+                           << "\n";
+        NewPhi->addIncoming(BBToInst[Pred], Pred);
+      } else if (auto leastDom =
+                     findLeastDominatingLoad(Pred, OPI, LoadsOrPhis, PreHeader_, DT)) {
+        HIPSYCL_DEBUG_INFO << "   Adding incoming2 " << *leastDom << " from " << Pred->getName()
+                           << "\n";
+        NewPhi->addIncoming(leastDom, Pred);
+      } else {
+        assert(false && "Should have found a dominating value");
+      }
+    }
+  }
+  if (auto ReplaceWith = findLeastDominatingLoad(I, OPI, InstLoadMap[OPI], PreHeader_, DT)) {
+    HIPSYCL_DEBUG_INFO << "   Using " << *ReplaceWith << " for use in " << I << "\n";
+
+    I.replaceUsesOfWith(OPI, ReplaceWith);
+  }
+}
+
 // if the kernel contained a loop, it is possible, that values inside a single
 // subcfg don't dominate their uses inside the same subcfg. This function
 // identifies and fixes those values.
@@ -1045,40 +1140,45 @@ void SubCFG::fixSingleSubCfgValues(
               continue;
             }
 
-          llvm::AllocaInst *Alloca = nullptr;
-          if (auto *RemAlloca = RemappedInstAllocaMap.lookup(OPI))
-            Alloca = RemAlloca;
-          if (auto *LInst = llvm::dyn_cast<llvm::LoadInst>(OPI))
-            Alloca = utils::getLoopStateAllocaForLoad(*LInst);
-          if (!Alloca) {
-            HIPSYCL_DEBUG_INFO << "[SubCFG] No alloca, yet for " << *OPI << "\n";
-            Alloca = utils::arrayifyInstruction(
-                AllocaIP, OPI, ContIdx_,
-                VecInfo.getVectorShape(I).isUniform() ? nullptr : ReqdArrayElements);
-            VecInfo.setVectorShape(*Alloca, VecInfo.getVectorShape(I));
-          }
-
-          auto Idx = ContIdx_;
-#ifdef HIPSYCL_NO_PHIS_IN_SPLIT
-          // in split loop, OPI might be used multiple times, get the user, dominating this user
-          // and insert load there
-          llvm::Instruction *NewIP = &I;
-          for (auto *U : OPI->users()) {
-            if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U); UI && DT.dominates(UI, NewIP)) {
-              NewIP = UI;
+          // a contiguous value is recomputed on entry, others are loaded from their alloca
+          llvm::Instruction *Load = ContEntryValues_.lookup(OPI);
+          if (!Load) {
+            llvm::AllocaInst *Alloca = nullptr;
+            if (auto *RemAlloca = RemappedInstAllocaMap.lookup(OPI)) {
+              Alloca = RemAlloca;
+            } else if (auto *LInst = llvm::dyn_cast<llvm::LoadInst>(OPI)) {
+              Alloca = utils::getLoopStateAllocaForLoad(*LInst);
             }
-          }
+            if (!Alloca) {
+              HIPSYCL_DEBUG_INFO << "[SubCFG] No alloca, yet for " << *OPI << "\n";
+              Alloca = utils::arrayifyInstruction(
+                  AllocaIP, OPI, ContIdx_,
+                  VecInfo.getVectorShape(I).isUniform() ? nullptr : ReqdArrayElements);
+              VecInfo.setVectorShape(*Alloca, VecInfo.getVectorShape(I));
+            }
+
+            auto Idx = ContIdx_;
+#ifdef HIPSYCL_NO_PHIS_IN_SPLIT
+            // in split loop, OPI might be used multiple times, get the user, dominating this user
+            // and insert load there
+            llvm::Instruction *NewIP = &I;
+            for (auto *U : OPI->users()) {
+              if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U); UI && DT.dominates(UI, NewIP)) {
+                NewIP = UI;
+              }
+            }
 #else
-          // doesn't happen if we keep the PHIs
-          auto *NewIP = LoadIP;
-          if (!Alloca->isArrayAllocation()) {
-            NewIP = UniLoadIP;
-            Idx = llvm::ConstantInt::get(ContIdx_->getType(), 0);
-          }
+            // doesn't happen if we keep the PHIs
+            auto *NewIP = LoadIP;
+            if (!Alloca->isArrayAllocation()) {
+              NewIP = UniLoadIP;
+              Idx = llvm::ConstantInt::get(ContIdx_->getType(), 0);
+            }
 #endif
 
-          llvm::Instruction *Load = utils::loadFromAlloca(Alloca, Idx, NewIP, OPI->getName());
-          utils::copyDgbValues(OPI, Load, NewIP);
+            Load = utils::loadFromAlloca(Alloca, Idx, NewIP, OPI->getName());
+            utils::copyDgbValues(OPI, Load, NewIP);
+          }
 
 #ifdef HIPSYCL_NO_PHIS_IN_SPLIT
           I.replaceUsesOfWith(OPI, Load);
@@ -1086,6 +1186,9 @@ void SubCFG::fixSingleSubCfgValues(
 #else
           // if a loop is conditionally split, the first block in a subcfg might have another
           // incoming edge, need to insert a PHI node then
+          // This is a cheap special case for the first block in the subcfg.
+          // For all other cases, we have to use the more general, but also more expensive,
+          // dominance frontier based PHI insertion below.
           const auto NumPreds = std::distance(llvm::pred_begin(BB), llvm::pred_end(BB));
           if (!llvm::isa<llvm::PHINode>(I) && NumPreds > 1 &&
               std::find(llvm::pred_begin(BB), llvm::pred_end(BB), LoadBB_) != llvm::pred_end(BB)) {
@@ -1101,8 +1204,8 @@ void SubCFG::fixSingleSubCfgValues(
             InstLoadMap[OPI].push_back(PHINode);
           } else {
             InstLoadMap[OPI].push_back(Load);
-            // This fixes issue 1898
-            // Here, the issue was that an inner loop was split, and the outer loop wasn't split.
+            // This fixes issues 1898 and 2224.
+            // In issue 1898, an inner loop was split, and the outer loop wasn't split.
             // All loop indices are uniform in the outer loop.
             // Therefore, they were loaded only once in the uniload block.
             // However, when the outer loop takes its backedge (without another barrier),
@@ -1110,74 +1213,18 @@ void SubCFG::fixSingleSubCfgValues(
             // Therefore, we should create a PHI node after the backedge of the outer loop
             // to select between the value loaded in the uniload block and the value from
             // the backedge of the outer loop.
+            // This is also required if the use dominates OPI. Replacing OPI directly with the
+            // load in that case would hide a loop-carried update from later uses. If no merge is
+            // required, the IDF is empty and the load is used directly.
 
             // First calculate a dominance frontier for the load (in either load/uniload BB) and OPI
             // Then use this information to insert PHI nodes at the frontiers
             // Generally use findLeastDominatingLoad to find the right value to use
             // in the PHI nodes and for replacing the use in I.
-            if (!DT.dominates(&I, OPI)) {
-              llvm::ForwardIDFCalculator IDF(DT);
-
-              llvm::SmallPtrSet<llvm::BasicBlock *, 16> DefiningBlocks{OPI->getParent(), LoadBB_};
-              IDF.setDefiningBlocks(DefiningBlocks);
-
-              llvm::SmallPtrSet<llvm::BasicBlock *, 16> LiveInBlocks;
-              utils::PtrSetWrapper<decltype(LiveInBlocks)> Wrapper{LiveInBlocks};
-              // The predicate below could probably be way more precise, but this is safe for now.
-              // Todo: if we only use actual live-in blocks, we could reduce the number of PHIs
-              // inserted (unnecessarily).
-              std::copy_if(NewBlocks_.begin(), NewBlocks_.end(),
-                           std::inserter(Wrapper, Wrapper.end()), [&](auto *BB) { return true; });
-              IDF.setLiveInBlocks(LiveInBlocks);
-
-              llvm::SmallVector<llvm::BasicBlock *, 16> NewPhisToInsert;
-              IDF.calculate(NewPhisToInsert);
-
-              llvm::SmallDenseMap<llvm::BasicBlock *, llvm::Instruction *> BBToInst;
-              BBToInst.insert({OPI->getParent(), OPI});
-              BBToInst.insert({Load->getParent(), Load});
-
-              for (auto *DFB : NewPhisToInsert) {
-                assert(std::find(NewBlocks_.begin(), NewBlocks_.end(), DFB) != NewBlocks_.end() &&
-                       "Should be in the subcfg");
-                HIPSYCL_DEBUG_INFO << "[SubCFG] Need PHI in block " << DFB->getName()
-                                   << " for value " << *OPI << " used in " << I << "\n";
-                Builder.SetInsertPoint(DFB, DFB->getFirstInsertionPt());
-                auto *NewPhi = Builder.CreatePHI(OPI->getType(), llvm::pred_size(DFB),
-                                                 OPI->getName() + ".fixdom.phi");
-
-                llvm::SmallVector<llvm::Instruction *, 4> LoadsOrPhis;
-                llvm::transform(BBToInst, std::back_inserter(LoadsOrPhis),
-                                [](auto &Pair) { return Pair.second; });
-
-                for (auto *Pred : llvm::predecessors(DFB)) {
-                  HIPSYCL_DEBUG_INFO << "  Pred: " << Pred->getName() << "\n";
-                  if (BBToInst.find(Pred) != BBToInst.end()) {
-                    HIPSYCL_DEBUG_INFO << "   Adding incoming " << *BBToInst[Pred] << " from "
-                                       << Pred->getName() << "\n";
-                    NewPhi->addIncoming(BBToInst[Pred], Pred);
-                  } else if (auto leastDom =
-                                 findLeastDominatingLoad(Pred, OPI, LoadsOrPhis, PreHeader_, DT)) {
-                    HIPSYCL_DEBUG_INFO << "   Adding incoming2 " << *leastDom << " from "
-                                       << Pred->getName() << "\n";
-                    NewPhi->addIncoming(leastDom, Pred);
-                  } else {
-                    assert(false && "Should have found a dominating value");
-                  }
-                }
-
-                InstLoadMap[OPI].push_back(NewPhi);
-                BBToInst.insert({DFB, NewPhi});
-              }
-              if (auto ReplaceWith =
-                      findLeastDominatingLoad(I, OPI, InstLoadMap[OPI], PreHeader_, DT)) {
-                HIPSYCL_DEBUG_INFO << "   Using " << *ReplaceWith << " for use in " << I << "\n";
-
-                I.replaceUsesOfWith(OPI, ReplaceWith);
-              }
-            } else {
-              I.replaceUsesOfWith(OPI, Load);
-            }
+            llvm::SmallPtrSet<llvm::BasicBlock *, 16> DefiningBlocks{OPI->getParent(), LoadBB_};
+            llvm::Instruction *SeedDefs[] = {OPI, Load};
+            fixValueByDominanceFrontierPHIs(I, OPI, DefiningBlocks, SeedDefs, InstLoadMap, Builder,
+                                            DT);
           }
 #endif
         }
@@ -1447,7 +1494,7 @@ void formSubCfgs(llvm::Function &F, llvm::LoopInfo &LI, llvm::DominatorTree &DT,
 
   auto RImpl = getRegion(F, LI, Blocks);
   hipsycl::compiler::Region R{*RImpl};
-  auto VecInfo = getVectorizationInfo(F, R, LI, DT, PDT, Dim);
+  auto VecInfo = getVectorizationInfo(F, R, LI, DT, PDT, Dim, IsSscp);
 
   llvm::SmallPtrSet<llvm::BasicBlock *, 2> ExitingBlocks;
   R.getEndingBlocks(ExitingBlocks);

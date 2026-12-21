@@ -18,6 +18,7 @@
 #include "hipSYCL/compiler/sscp/DynamicFunctionSupport.hpp"
 #include "hipSYCL/compiler/sscp/StdAtomicRemapperPass.hpp"
 #include "hipSYCL/compiler/sscp/DeviceAssertPass.hpp"
+#include "hipSYCL/compiler/sscp/HcfRegistrationPass.hpp"
 #include "hipSYCL/compiler/CompilationState.hpp"
 #include "hipSYCL/compiler/cbs/IRUtils.hpp"
 #include "hipSYCL/compiler/sscp/pcuda/ExternDynamicLocalMemoryPass.hpp"
@@ -216,6 +217,68 @@ void replaceInvalidMSABICharsInSymbolNames(llvm::Module &M) {
 }
 #endif
 
+void removeModuleFlag(llvm::Module& M, llvm::StringRef Name) {
+  llvm::SmallVector<llvm::Module::ModuleFlagEntry, 8> Flags;
+  M.getModuleFlagsMetadata(Flags);
+
+  if(Flags.empty())
+    return;
+
+  if(auto* NMD = M.getNamedMetadata("llvm.module.flags"))
+    M.eraseNamedMetadata(NMD);
+
+  for(const auto& Flag : Flags) {
+    if(Flag.Key->getString() == Name)
+      continue;
+
+    M.addModuleFlag(Flag.Behavior, Flag.Key->getString(), Flag.Val);
+  }
+}
+
+void removeLinkerOptionsByPrefixes(
+    llvm::Module& M,
+    llvm::ArrayRef<llvm::StringRef> Prefixes) {
+
+  llvm::NamedMDNode* NMD = M.getNamedMetadata("llvm.linker.options");
+  if(!NMD)
+    return;
+
+  auto StartsWithPrefix = [&](llvm::StringRef Option) {
+    for(auto Prefix : Prefixes) {
+      if(llvmutils::starts_with(Option, Prefix))
+        return true;
+    }
+
+    return false;
+  };
+
+  llvm::SmallVector<llvm::MDNode*, 8> RemainingOptions;
+
+  for(unsigned i = 0; i < NMD->getNumOperands(); ++i) {
+    llvm::MDNode* OptionNode = NMD->getOperand(i);
+
+    bool Remove = false;
+    if(OptionNode && OptionNode->getNumOperands() > 0) {
+      if(auto* Option = llvm::dyn_cast<llvm::MDString>(OptionNode->getOperand(0))) {
+        Remove = StartsWithPrefix(Option->getString());
+      }
+    }
+
+    if(!Remove)
+      RemainingOptions.push_back(OptionNode);
+  }
+
+  M.eraseNamedMetadata(NMD);
+
+  if(!RemainingOptions.empty()) {
+    llvm::NamedMDNode* NewNMD =
+        M.getOrInsertNamedMetadata("llvm.linker.options");
+
+    for(llvm::MDNode* OptionNode : RemainingOptions)
+      NewNMD->addOperand(OptionNode);
+  }
+}
+
 std::unique_ptr<llvm::Module> generateDeviceIR(llvm::Module &M,
                                                const std::vector<std::string>& DynamicFunctions,
                                                std::vector<KernelInfo> &KernelInfoOutput,
@@ -274,6 +337,15 @@ std::unique_ptr<llvm::Module> generateDeviceIR(llvm::Module &M,
   StringAttrsToRemove.push_back("target-cpu");
   StringAttrsToRemove.push_back("target-features");
   StringAttrsToRemove.push_back("tune-cpu");
+  
+  // Remove host-specific module flags that should not leak into generic device IR
+  removeModuleFlag(*DeviceModule, "wchar_size");
+  removeModuleFlag(*DeviceModule, "EnableSplitLTOUnit");
+
+#ifdef _WIN32
+  // Remove MSVC host linker directives from generic device IR
+  removeLinkerOptionsByPrefixes(*DeviceModule, {"/"});
+#endif
 
   llvm::SmallSet<llvm::Function *, 16> AcppNoInlineFunctions;
   utils::findFunctionsWithStringAnnotations(
@@ -390,7 +462,7 @@ std::unique_ptr<llvm::Module> generateDeviceIR(llvm::Module &M,
 
   DeviceMAM.clear();
   if(!PreoptimizeSSCPKernels) {
-    llvm::ModulePassManager MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O0);
+    llvm::ModulePassManager MPM = PB.buildO0DefaultPipeline(llvm::OptimizationLevel::O0);
     MPM.run(*DeviceModule, DeviceMAM);
   } else {
     llvm::ModulePassManager MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
@@ -562,12 +634,21 @@ llvm::PreservedAnalyses TargetSeparationPass::run(llvm::Module &M,
 
     {
       ScopedPrintingTimer Timer {"S1 IR constant application"};
+      // Important: Last argument (CreateIfUnused) must be true, so that the HCF
+      // GV will always be generated, and can then be processed by the HcfRegistrationPass
+      // in the next step
       S1IRConstantReplacer HostSideReplacer{
           {{SscpIsHostIdentifier, 1}, {SscpIsDeviceIdentifier, 0}},
           {{SscpHcfObjectIdIdentifier, HcfObjectId}, {SscpHcfObjectSizeIdentifier, HcfString.size()}},
-          {{SscpHcfContentIdentifier, HcfString}}};
+          {{SscpHcfContentIdentifier, HcfString}}, true};
 
       HostSideReplacer.run(M, MAM);
+    }
+
+    {
+      ScopedPrintingTimer Timer {"HCF Registration"};
+      HcfRegistrationPass HRP;
+      HRP.run(M, MAM);
     }
 
     {

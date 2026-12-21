@@ -19,6 +19,8 @@
 BOOST_FIXTURE_TEST_SUITE(group_functions_tests, reset_device_fixture)
 
 BOOST_AUTO_TEST_CASE(group_x_of_local) {
+  SKIP_IF_MOLTENVK(sycl::device{})
+
   using T = char;
 
   const size_t elements_per_thread = 1;
@@ -40,10 +42,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_local) {
                                                "any_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -60,10 +62,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_local) {
           "all_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -80,10 +82,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_local) {
           "none_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
@@ -112,7 +114,7 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_local) {
                                                 "any_of", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
 
@@ -129,7 +131,7 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_local) {
             "all_of bool sub group", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
 
@@ -146,13 +148,15 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_local) {
             "none_of", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
   }
 }
 
 BOOST_AUTO_TEST_CASE(group_x_of_ptr_function) {
+  SKIP_IF_MOLTENVK(sycl::device{})
+
   using T = char;
 
   const size_t elements_per_thread = 3;
@@ -181,10 +185,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_ptr_function) {
                                                "any_of", 0, 2 * global_size);
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -208,10 +212,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_ptr_function) {
           "all_of", 0, 2 * global_size);
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -236,15 +240,17 @@ BOOST_AUTO_TEST_CASE(group_x_of_ptr_function) {
           "none_of", 0, 2 * global_size);
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
 
 BOOST_AUTO_TEST_CASE(group_x_of_function) {
+  SKIP_IF_MOLTENVK(sycl::device{})
+
   using T = char;
 
   const size_t elements_per_thread = 1;
@@ -267,10 +273,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_function) {
                                                "any_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -288,10 +294,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_function) {
           "all_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 
@@ -309,10 +315,10 @@ BOOST_AUTO_TEST_CASE(group_x_of_function) {
           "none_of");
     };
 
-    test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
 
-    test_nd_group_function_2d<__LINE__, T>(elements_per_thread, data_generator,
+    test_nd_group_function_2d<T>(elements_per_thread, data_generator,
                                            tested_function, validation_function);
   }
 }
@@ -342,7 +348,7 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_function) {
                                                 "any_of", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
 
@@ -360,7 +366,7 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_function) {
             "all_of", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
 
@@ -378,7 +384,7 @@ BOOST_AUTO_TEST_CASE(sub_group_x_of_function) {
             "none_of", subgroup_size);
       };
 
-      test_nd_group_function_1d<__LINE__, T>(elements_per_thread, data_generator,
+      test_nd_group_function_1d<T>(elements_per_thread, data_generator,
                                             tested_function, validation_function);
     }
   }

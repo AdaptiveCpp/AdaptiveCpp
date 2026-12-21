@@ -1,5 +1,5 @@
 
-set(LLVM_TO_BACKEND_INCLUDE_DIRS 
+set(LLVM_TO_BACKEND_INCLUDE_DIRS
   ../../../include
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${ACPP_BINARY_ROOT}/include)
@@ -28,6 +28,12 @@ function(create_llvm_based_library)
       ${sources})
   endif()
 
+  if(NOT APPLE AND NOT WIN32)
+    set_target_properties(${target} PROPERTIES
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
+  endif()
+
   target_include_directories(${target} PRIVATE
     ${LLVM_TO_BACKEND_INCLUDE_DIRS})
   target_include_directories(${target} SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
@@ -38,7 +44,11 @@ function(create_llvm_based_library)
   target_compile_definitions(${target} PRIVATE -DHIPSYCL_COMPILER_COMPONENT)
 
   if(NOT ACPP_LLVM_COMPONENT)
-    find_library(LLVM_LIBRARY NAMES LLVM LLVM-${LLVM_VERSION_MAJOR} HINTS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(CMAKE_CROSSCOMPILING)
+      find_library(LLVM_LIBRARY NAMES LLVM LLVM-${LLVM_VERSION_MAJOR} HINTS ${LLVM_LIBRARY_DIRS} NO_CMAKE_FIND_ROOT_PATH)
+    else()
+      find_library(LLVM_LIBRARY NAMES LLVM LLVM-${LLVM_VERSION_MAJOR} HINTS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    endif()
     if(NOT LLVM_LIBRARY)
       message(FATAL_ERROR "LLVM at ${LLVM_DIR} does not have libLLVM.so. Disable advanced compiler-based functionality (-DACPP_COMPILER_FEATURE_PROFILE=minimal, not recommended for most use cases) or choose another LLVM installation")
     endif()
@@ -53,12 +63,19 @@ function(create_llvm_based_library)
   # We need symbolic functions for stdpar
   target_link_libraries(${target} PRIVATE ${HIPSYCL_STDPAR_RT_LINKER_FLAGS})
 
+  if(NOT LLVM_ENABLE_EH)
+    target_compile_options(${target} PRIVATE -fno-exceptions)
+  endif()
+  if(NOT LLVM_ENABLE_RTTI)
+    target_compile_options(${target} PRIVATE -fno-rtti)
+  endif()
+
   if(ACPP_LLVM_COMPONENT)
     add_dependencies(${target} intrinsics_gen)
   endif()
-  
+
   set(install_subdir hipSYCL/llvm-to-backend)
-  install(TARGETS ${target} 
+  install(TARGETS ${target}
     RUNTIME DESTINATION bin/${install_subdir}
     LIBRARY DESTINATION lib/${install_subdir}
     ARCHIVE DESTINATION lib/${install_subdir})
@@ -79,7 +96,7 @@ function(create_llvm_to_backend_library)
   set(sources ${CREATE_LLVM_LIBRARY_SOURCES})
 
   if(WIN32)
-  set(MODE STATIC)
+    set(MODE STATIC)
   endif()
   create_llvm_based_library(TARGET ${target} ${MODE} SOURCES ${sources})
   target_link_libraries(${target} PUBLIC llvm-to-backend)
@@ -98,7 +115,7 @@ function(create_llvm_to_backend_tool)
 
   set(target ${CREATE_LLVM_TOOL_TARGET})
   set(sources ${CREATE_LLVM_TOOL_SOURCES})
- 
+
   add_executable(${target}-tool ${sources})
 
   target_include_directories(${target}-tool PRIVATE
@@ -146,8 +163,8 @@ if(WITH_SSCP_COMPILER)
   create_llvm_based_library(
     ${MODE}
     TARGET llvm-to-backend
-    SOURCES 
-      LLVMToBackend.cpp 
+    SOURCES
+      LLVMToBackend.cpp
       AddressSpaceInferencePass.cpp
       KnownGroupSizeOptPass.cpp
       KnownPtrParamAlignmentOptPass.cpp
@@ -160,7 +177,7 @@ if(WITH_SSCP_COMPILER)
       )
 
   target_compile_definitions(llvm-to-backend PRIVATE
-    -DACPP_CLANG_PATH="${CLANG_INSTALLED_PATH}" 
+    -DACPP_CLANG_PATH="${CLANG_INSTALLED_PATH}"
   )
   target_link_libraries(llvm-to-backend PUBLIC
     acpp-common
@@ -168,8 +185,8 @@ if(WITH_SSCP_COMPILER)
 
   if(WITH_LLVM_TO_SPIRV)
     add_hipsycl_llvm_backend(
-      BACKEND spirv 
-      LIBRARY spirv/LLVMToSpirv.cpp 
+      BACKEND spirv
+      LIBRARY spirv/LLVMToSpirv.cpp
       TOOL spirv/LLVMToSpirvTool.cpp)
 
     # Install LLVM-SPIRV translator for llvm-to-spirv
@@ -179,7 +196,12 @@ if(WITH_SSCP_COMPILER)
     set(LLVMSPIRV_RELATIVE_INSTALLDIR lib/hipSYCL/ext/llvm-spirv)
     set(LLVMSPIRV_INSTALLDIR ${CMAKE_INSTALL_PREFIX}/${LLVMSPIRV_RELATIVE_INSTALLDIR})
     set(LLVMSPIRV_PATH ${LLVMSPIRV_INSTALLDIR}/bin/llvm-spirv)
-    set(LLVMSPIRV_RELATIVE_PATH ${LLVMSPIRV_RELATIVE_INSTALLDIR}/bin/llvm-spirv)
+    if(WIN32)
+      set(LLVMSPIRV_EXECUTABLE_NAME "llvm-spirv.exe")
+    else()
+      set(LLVMSPIRV_EXECUTABLE_NAME "llvm-spirv")
+    endif()
+    set(LLVMSPIRV_RELATIVE_PATH ${LLVMSPIRV_RELATIVE_INSTALLDIR}/bin/${LLVMSPIRV_EXECUTABLE_NAME})
 
     ExternalProject_Add(LLVMSpirvTranslator
       GIT_REPOSITORY https://github.com/AdaptiveCpp/SPIRV-LLVM-Translator
@@ -191,6 +213,7 @@ if(WITH_SSCP_COMPILER)
       CMAKE_ARGS
         -DCMAKE_C_COMPILER:PATH=${CMAKE_C_COMPILER}
         -DCMAKE_CXX_COMPILER:PATH=${CMAKE_CXX_COMPILER}
+        -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
       CMAKE_CACHE_ARGS
         -DLLVM_SPIRV_BUILD_EXTERNAL:BOOL=YES
         -DLLVM_DIR:PATH=${LLVM_DIR}
@@ -206,19 +229,20 @@ if(WITH_SSCP_COMPILER)
     )
 
     #install(TARGETS InstallLLVMSpirvTranslator)
-    install(CODE "execute_process(COMMAND ${CMAKE_COMMAND} --build . --target InstallLLVMSpirvTranslator)")
+    install(CODE [[
+      execute_process(COMMAND "${CMAKE_COMMAND}" --build . --target InstallLLVMSpirvTranslator)
+    ]])
 
     add_dependencies(llvm-to-spirv LLVMSpirvTranslator)
     target_compile_definitions(llvm-to-spirv PRIVATE
+      -DHIPSYCL_LLVMSPIRV_NAME="${LLVMSPIRV_EXECUTABLE_NAME}"
       -DHIPSYCL_RELATIVE_LLVMSPIRV_PATH="${LLVMSPIRV_RELATIVE_PATH}")
-    
-    
   endif()
 
   if(WITH_LLVM_TO_PTX)
     add_hipsycl_llvm_backend(
-      BACKEND ptx 
-      LIBRARY ptx/LLVMToPtx.cpp 
+      BACKEND ptx
+      LIBRARY ptx/LLVMToPtx.cpp
       TOOL ptx/LLVMToPtxTool.cpp)
 
     target_compile_definitions(llvm-to-ptx PRIVATE
@@ -228,14 +252,14 @@ if(WITH_SSCP_COMPILER)
 
   if(WITH_LLVM_TO_AMDGPU_AMDHSA)
     add_hipsycl_llvm_backend(
-      BACKEND amdgpu 
-      LIBRARY amdgpu/LLVMToAmdgpu.cpp 
+      BACKEND amdgpu
+      LIBRARY amdgpu/LLVMToAmdgpu.cpp
       TOOL amdgpu/LLVMToAmdgpuTool.cpp)
 
     target_compile_definitions(llvm-to-amdgpu PRIVATE
       -DACPP_ROCM_PATH="${ROCM_PATH}"
       -DACPP_ROCM_DEVICE_LIBS_PATH="${ROCM_DEVICE_LIBS_PATH}")
-    
+
     find_program(HIPCC_PATH hipcc HINTS ${ROCM_PATH}/bin)
     if(HIPCC_PATH)
       target_compile_definitions(llvm-to-amdgpu PRIVATE
@@ -243,7 +267,7 @@ if(WITH_SSCP_COMPILER)
     endif()
 
     find_library(HIPRTC_LIBRARY hiprtc HINTS ${ROCM_PATH}/lib)
-   
+
     if(HIPRTC_LIBRARY)
       message(STATUS "Found hipRTC: ${HIPRTC_LIBRARY}")
 
@@ -268,9 +292,15 @@ if(WITH_SSCP_COMPILER)
         set(HOST_LLC_CPU_FLAG -mcpu=native)
         set(HOST_OPT_CPU_FLAG --mcpu=native)
       else()
+       if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+        # We don't know the exact CPU arch, so generic ensure correct ASM is generated
+        set(HOST_LLC_CPU_FLAG "-mcpu=generic")
+        set(HOST_OPT_CPU_FLAG "--mcpu=generic")
+       else()
         set(HOST_LLC_CPU_FLAG "")
         set(HOST_OPT_CPU_FLAG "")
         message(SEND_ERROR "Could not determine that llc -mcpu=native works. Please provide the CPU that AdaptiveCpp should target at JIT-time using -DACPP_HOST_FORCE_MCPU_TARGET")
+       endif()
       endif()
     else()
       set(HOST_LLC_CPU_FLAG "-mcpu=${ACPP_HOST_FORCE_MCPU_TARGET}")
@@ -278,10 +308,103 @@ if(WITH_SSCP_COMPILER)
     endif()
     message(STATUS "llvm-to-host: Using llc compilation flag to target native CPU: ${HOST_LLC_CPU_FLAG}")
 
+    if(WIN32)
+      add_library(acpp-sscp-host-c-runtime-import-obj OBJECT host/WindowsHostCRuntime.cpp)
+      target_compile_options(acpp-sscp-host-c-runtime-import-obj PRIVATE /Zl)
+
+      set(ACPP_HOST_C_RUNTIME_DEF "${CMAKE_CURRENT_BINARY_DIR}/WindowsHostCRuntimeImport.def")
+      set(ACPP_HOST_C_RUNTIME_IMPORT_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/WindowsHostCRuntimeImport.lib")
+      set(ACPP_HOST_COMPILER_RUNTIME_IMPORT_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/WindowsHostCompilerRuntimeImport.lib")
+      set(ACPP_HOST_C_RUNTIME_IMPORT_DIRECTORY "${LLVM_LIBRARY_OUTPUT_INTDIR}/hipSYCL")
+      set(ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY "${ACPP_HOST_C_RUNTIME_IMPORT_DIRECTORY}/acpp-sscp-host-c-runtime-import.lib")
+
+      # These paths and build dependencies assume that AdaptiveCpp is built as part of LLVM.
+      # Building AdaptiveCpp as a Clang plugin may require locating the tools in an existing LLVM installation instead.
+      set(ACPP_LLVM_READOBJ "${LLVM_RUNTIME_OUTPUT_INTDIR}/llvm-readobj${CMAKE_EXECUTABLE_SUFFIX}")
+      set(ACPP_LLVM_DLLTOOL "${LLVM_RUNTIME_OUTPUT_INTDIR}/llvm-dlltool${CMAKE_EXECUTABLE_SUFFIX}")
+      set(ACPP_LLVM_AR "${LLVM_RUNTIME_OUTPUT_INTDIR}/llvm-ar${CMAKE_EXECUTABLE_SUFFIX}")
+
+      file(TO_CMAKE_PATH "$ENV{SystemRoot}/System32/ucrtbase.dll" ACPP_UCRT_DLL)
+
+      add_custom_command(
+        OUTPUT "${ACPP_HOST_C_RUNTIME_DEF}"
+        COMMAND
+          "${CMAKE_COMMAND}"
+          "-DLLVM_READOBJ=${ACPP_LLVM_READOBJ}"
+          "-DUCRT_DLL=${ACPP_UCRT_DLL}"
+          "-DOUTPUT_DEF=${ACPP_HOST_C_RUNTIME_DEF}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/host/GenerateWindowsHostCRuntimeImportDef.cmake"
+        DEPENDS
+          llvm-readobj
+          "${ACPP_UCRT_DLL}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/host/GenerateWindowsHostCRuntimeImportDef.cmake"
+        VERBATIM
+      )
+
+      add_custom_command(
+        OUTPUT "${ACPP_HOST_C_RUNTIME_IMPORT_ARCHIVE}"
+        COMMAND
+          "${ACPP_LLVM_DLLTOOL}"
+          -d "${ACPP_HOST_C_RUNTIME_DEF}"
+          -l "${ACPP_HOST_C_RUNTIME_IMPORT_ARCHIVE}"
+        DEPENDS
+          llvm-dlltool
+          "${ACPP_HOST_C_RUNTIME_DEF}"
+        VERBATIM
+      )
+
+      add_custom_command(
+        OUTPUT "${ACPP_HOST_COMPILER_RUNTIME_IMPORT_ARCHIVE}"
+        COMMAND
+          "${ACPP_LLVM_DLLTOOL}"
+          -d "${CMAKE_CURRENT_SOURCE_DIR}/host/WindowsHostCompilerRuntimeImport.def"
+          -l "${ACPP_HOST_COMPILER_RUNTIME_IMPORT_ARCHIVE}"
+        DEPENDS
+          llvm-dlltool
+          "${CMAKE_CURRENT_SOURCE_DIR}/host/WindowsHostCompilerRuntimeImport.def"
+        VERBATIM
+      )
+
+      add_custom_command(
+        OUTPUT "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}"
+        COMMAND
+          "${CMAKE_COMMAND}" -E make_directory
+          "${ACPP_HOST_C_RUNTIME_IMPORT_DIRECTORY}"
+        COMMAND
+          "${CMAKE_COMMAND}" -E rm -f
+          "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}"
+        COMMAND
+          "${ACPP_LLVM_AR}"
+          qcL
+          "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}"
+          "${ACPP_HOST_C_RUNTIME_IMPORT_ARCHIVE}"
+          "${ACPP_HOST_COMPILER_RUNTIME_IMPORT_ARCHIVE}"
+        COMMAND
+          "${ACPP_LLVM_AR}"
+          rcs
+          "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}"
+          $<TARGET_OBJECTS:acpp-sscp-host-c-runtime-import-obj>
+        DEPENDS
+          llvm-ar
+          acpp-sscp-host-c-runtime-import-obj
+          $<TARGET_OBJECTS:acpp-sscp-host-c-runtime-import-obj>
+          "${ACPP_HOST_C_RUNTIME_IMPORT_ARCHIVE}"
+          "${ACPP_HOST_COMPILER_RUNTIME_IMPORT_ARCHIVE}"
+        VERBATIM
+      )
+
+      add_custom_target(acpp-sscp-host-c-runtime-import DEPENDS "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}")
+      install(FILES "${ACPP_HOST_C_RUNTIME_IMPORT_LIBRARY}" DESTINATION "lib/hipSYCL")
+    endif()
+
     add_hipsycl_llvm_backend(
       BACKEND host
       LIBRARY host/LLVMToHost.cpp host/HostKernelWrapperPass.cpp host/StaticLocalMemoryPass.cpp
       TOOL host/LLVMToHostTool.cpp)
+
+    if(WIN32)
+      add_dependencies(llvm-to-host acpp-sscp-host-c-runtime-import)
+    endif()
 
     target_compile_definitions(llvm-to-host PRIVATE
       -DACPP_LLC_HOST_CPU_FLAG="${HOST_LLC_CPU_FLAG}"
@@ -289,6 +412,38 @@ if(WITH_SSCP_COMPILER)
       -DACPP_LLC_ADDITIONAL_FLAGS="${HOST_ADDITIONAL_LLC_FLAGS}"
       -DACPP_OPT_ADDITIONAL_FLAGS="${HOST_ADDITIONAL_OPT_FLAGS}")
     target_link_libraries(llvm-to-host PRIVATE acpp-clang-cbs)
+  endif()
+
+  if(WITH_LLVM_TO_METAL)
+    add_hipsycl_llvm_backend(
+      BACKEND metal
+      LIBRARY
+        metal/LLVMToMetal.cpp
+        metal/HLExtractionPass.cpp
+        metal/PointerTranslationAnnotationPass.cpp
+        metal/PointerTranslationPass.cpp
+        metal/IntegerLegalizationPass.cpp
+        metal/HLTree.cpp
+        metal/Emitter.cpp
+      TOOL metal/LLVMToMetalTool.cpp)
+  endif()
+
+  if(WITH_LLVM_TO_VULKAN)
+    add_hipsycl_llvm_backend(
+      BACKEND clspv
+      LIBRARY clspv/LLVMToCLSPV.cpp
+      clspv/AddrSpaceCastRemovalPass.cpp
+      clspv/FoldChainedGEPsPass.cpp
+      clspv/LegalizeIntWidthsPass.cpp
+      clspv/RemoveUnusedIntrinsicsPass.cpp
+      clspv/MemsetLoweringPass.cpp
+      clspv/ConstantAddrSpacePass.cpp
+      TOOL clspv/LLVMToCLSPVTool.cpp)
+
+    find_program(ACPP_CLSPV_PATH NAMES clspv REQUIRED CACHE STRING)
+
+    message(STATUS "Using clspv at: ${ACPP_CLSPV_PATH}")
+    target_compile_definitions(llvm-to-clspv PRIVATE -DACPP_CLSPV_PATH="${ACPP_CLSPV_PATH}")
   endif()
 
 endif()

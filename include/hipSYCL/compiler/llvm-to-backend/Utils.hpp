@@ -12,6 +12,9 @@
 #define HIPSYCL_LLVM_TO_BACKEND_UTILS_HPP
 
 #include <atomic>
+#include <optional>
+#include <sstream>
+#include <array>
 
 #include "hipSYCL/compiler/llvm-to-backend/LLVMToBackend.hpp"
 #include "hipSYCL/common/debug.hpp"
@@ -23,6 +26,7 @@
 #include <llvm/Support/Casting.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/User.h>
 #include <llvm/IR/Argument.h>
@@ -35,6 +39,10 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Passes/PassBuilder.h>
+
+#if LLVM_VERSION_MAJOR < 16
+#include <llvm/ADT/Optional.h>
+#endif
 
 namespace hipsycl {
 namespace compiler {
@@ -344,12 +352,198 @@ private:
   llvm::SmallDenseMap<llvm::Type*, llvm::Type*> PointerWrapperTypes;
 };
 
-std::string getClangPath();
-std::string getLLCPath();
-std::string getLLDPath();
-std::string getOptPath();
-std::string getBitcodePath();
-std::string getRedistPackageBitcodePath(const std::string& backend);
+template<class T>
+std::optional<T> getEnvironmentVariable(const std::string& Name) {
+  std::string EnvName = Name;
+  std::transform(EnvName.begin(), EnvName.end(), EnvName.begin(), ::toupper);
+
+  if(const char* EnvVal = std::getenv(("ACPP_S2_"+EnvName).c_str())) {
+    T val;
+    std::stringstream sstr{std::string{EnvVal}};
+    sstr >> val;
+    if (!sstr.fail() && !sstr.bad()) {
+      return val;
+    }
+  }
+  return {};
+}
+
+template<class T>
+T getEnvironmentVariableOrDefault(const std::string& Name,
+                                      const T& Default) {
+  std::optional<T> v = getEnvironmentVariable<T>(Name);
+  if(v.has_value()) {
+    return v.value();
+  }
+  return Default;
+}
+
+ACPP_DEFAULT_VISIBILITY std::string getClangPath();
+ACPP_DEFAULT_VISIBILITY std::string getLLCPath();
+ACPP_DEFAULT_VISIBILITY std::string getLLDPath();
+ACPP_DEFAULT_VISIBILITY std::string getOptPath();
+ACPP_DEFAULT_VISIBILITY std::string getLibSvmlDir();
+ACPP_DEFAULT_VISIBILITY std::string getLibSleefDir();
+ACPP_DEFAULT_VISIBILITY std::string getLibAmathDir();
+ACPP_DEFAULT_VISIBILITY std::string getLibMvecDir();
+ACPP_DEFAULT_VISIBILITY std::string getBitcodePath();
+ACPP_DEFAULT_VISIBILITY std::string getRedistPackageBitcodePath(const std::string& backend);
+#ifdef _WIN32
+std::string getHostCRuntimeImportLibraryPath();
+#endif
+
+#if LLVM_VERSION_MAJOR >= 16
+ACPP_DEFAULT_VISIBILITY int executeAndWait(
+    llvm::StringRef Program,
+    llvm::ArrayRef<llvm::StringRef> Args,
+    std::optional<llvm::ArrayRef<llvm::StringRef>> Env = std::nullopt,
+    llvm::ArrayRef<std::optional<llvm::StringRef>> Redirects = {});
+#else
+ACPP_DEFAULT_VISIBILITY int executeAndWait(
+    llvm::StringRef Program,
+    llvm::ArrayRef<llvm::StringRef> Args,
+    llvm::Optional<llvm::ArrayRef<llvm::StringRef>> Env = llvm::None,
+    llvm::ArrayRef<llvm::Optional<llvm::StringRef>> Redirects = {});
+#endif
+
+// Some backends do not correctly lower LLVM intrinsics;
+// this function replaces them with acpp builtins.
+// This should be done before linking in AdaptiveCpp builtin
+// bitcode libraries.
+template <int N>
+inline void replaceLLVMIntrinsicsWithAcppBuiltins(
+    llvm::Module &M, const std::array<std::array<const char *, 2>, N> &IntrinsicReplacementMap) {
+  
+  for(auto& RM : IntrinsicReplacementMap) {
+    if(auto* F = M.getFunction(RM[0])) {
+      llvm::Function* Replacement = M.getFunction(RM[1]);
+
+      if(!Replacement) {
+        Replacement = llvm::Function::Create(F->getFunctionType(),
+                                             llvm::GlobalValue::ExternalLinkage, RM[1], M);
+      }
+      if(F->getFunctionType() == Replacement->getFunctionType()) {
+        F->replaceAllUsesWith(Replacement);
+      }
+    }
+  }
+}
+
+inline void replaceLLVMIntrinsicsWithAcppBuiltins(llvm::Module& M) {
+  using IntrinsicMapping = std::array<const char*, 2>;
+  static constexpr std::array IntrinsicReplacementMap = {
+    IntrinsicMapping{"llvm.pow.f32", "__acpp_sscp_pow_f32"},
+    IntrinsicMapping{"llvm.pow.f64", "__acpp_sscp_pow_f64"},
+    IntrinsicMapping{"llvm.exp.f32", "__acpp_sscp_exp_f32"},
+    IntrinsicMapping{"llvm.exp.f64", "__acpp_sscp_exp_f64"},
+    IntrinsicMapping{"llvm.exp2.f32", "__acpp_sscp_exp2_f32"},
+    IntrinsicMapping{"llvm.exp2.f64", "__acpp_sscp_exp2_f64"},
+    IntrinsicMapping{"llvm.exp10.f32", "__acpp_sscp_exp10_f32"},
+    IntrinsicMapping{"llvm.exp10.f64", "__acpp_sscp_exp10_f64"},
+    IntrinsicMapping{"llvm.cos.f32", "__acpp_sscp_cos_f32"},
+    IntrinsicMapping{"llvm.cos.f64", "__acpp_sscp_cos_f64"},
+    IntrinsicMapping{"llvm.sin.f32", "__acpp_sscp_sin_f32"},
+    IntrinsicMapping{"llvm.sin.f64", "__acpp_sscp_sin_f64"},
+    // tan not fine in LLVM 21
+    IntrinsicMapping{"llvm.tan.f32", "__acpp_sscp_tan_f32"},
+    IntrinsicMapping{"llvm.tan.f64", "__acpp_sscp_tan_f64"},
+    IntrinsicMapping{"llvm.log.f32", "__acpp_sscp_log_f32"},
+    IntrinsicMapping{"llvm.log.f64", "__acpp_sscp_log_f64"},
+    IntrinsicMapping{"llvm.log2.f32", "__acpp_sscp_log2_f32"},
+    IntrinsicMapping{"llvm.log2.f64", "__acpp_sscp_log2_f64"},
+    IntrinsicMapping{"llvm.log10.f32", "__acpp_sscp_log10_f32"},
+    IntrinsicMapping{"llvm.log10.f64", "__acpp_sscp_log10_f64"},
+    // asin and a cos not fine in LLVM 21
+    IntrinsicMapping{"llvm.asin.f32", "__acpp_sscp_asin_f32"},
+    IntrinsicMapping{"llvm.asin.f64", "__acpp_sscp_asin_f64"},
+    IntrinsicMapping{"llvm.acos.f32", "__acpp_sscp_acos_f32"},
+    IntrinsicMapping{"llvm.acos.f64", "__acpp_sscp_acos_f64"},
+    // atan at least with LLVM 20 needs remapping
+    IntrinsicMapping{"llvm.atan.f32", "__acpp_sscp_atan_f32"},
+    IntrinsicMapping{"llvm.atan.f64", "__acpp_sscp_atan_f64"},
+    // LLVM21 emits sinh, cosh, tanh and atan2 IR directly, remap these
+    IntrinsicMapping{"llvm.sinh.f32", "__acpp_sscp_sinh_f32"},
+    IntrinsicMapping{"llvm.sinh.f64", "__acpp_sscp_sinh_f64"},
+    IntrinsicMapping{"llvm.cosh.f32", "__acpp_sscp_cosh_f32"},
+    IntrinsicMapping{"llvm.cosh.f64", "__acpp_sscp_cosh_f64"},
+    IntrinsicMapping{"llvm.tanh.f32", "__acpp_sscp_tanh_f32"},
+    IntrinsicMapping{"llvm.tanh.f64", "__acpp_sscp_tanh_f64"},
+    IntrinsicMapping{"llvm.atan2.f32", "__acpp_sscp_atan2_f32"},
+    IntrinsicMapping{"llvm.atan2.f64", "__acpp_sscp_atan2_f64"}
+  };
+
+  replaceLLVMIntrinsicsWithAcppBuiltins<IntrinsicReplacementMap.size()>(M, IntrinsicReplacementMap);
+}
+
+// llvm.modf returns {fractional part, integral part}, and some backends
+// cannot select it. The acpp builtins return the fractional part and
+// store the integral part through a pointer.
+inline void replaceLLVMModfWithAcppBuiltins(llvm::Module& M) {
+  using IntrinsicMapping = std::array<const char*, 2>;
+  static constexpr std::array ModfReplacementMap = {
+    IntrinsicMapping{"llvm.modf.f32", "__acpp_sscp_modf_f32"},
+    IntrinsicMapping{"llvm.modf.f64", "__acpp_sscp_modf_f64"}
+  };
+
+  for(auto& RM : ModfReplacementMap) {
+    llvm::Function* F = M.getFunction(RM[0]);
+    if(!F) {
+      continue;
+    }
+    llvm::Type* FloatTy = F->getFunctionType()->getParamType(0);
+    llvm::PointerType* PtrTy = llvm::PointerType::getUnqual(M.getContext());
+    llvm::FunctionCallee Replacement = M.getOrInsertFunction(RM[1], FloatTy, FloatTy, PtrTy);
+
+    for(llvm::User* U : llvm::make_early_inc_range(F->users())) {
+      auto* CI = llvm::dyn_cast<llvm::CallInst>(U);
+      if(!CI) {
+        continue;
+      }
+      llvm::BasicBlock& Entry = CI->getFunction()->getEntryBlock();
+      llvm::IRBuilder<> Builder{&Entry, Entry.getFirstInsertionPt()};
+      llvm::Value* IntPart = Builder.CreateAlloca(FloatTy);
+
+      Builder.SetInsertPoint(CI);
+      llvm::Value* FracPart = Builder.CreateCall(
+          Replacement, {CI->getArgOperand(0), Builder.CreateAddrSpaceCast(IntPart, PtrTy)});
+      llvm::Value* Result = llvm::PoisonValue::get(CI->getType());
+      Result = Builder.CreateInsertValue(Result, FracPart, 0);
+      Result = Builder.CreateInsertValue(Result, Builder.CreateLoad(FloatTy, IntPart), 1);
+
+      CI->replaceAllUsesWith(Result);
+      CI->eraseFromParent();
+    }
+  }
+}
+
+// Some backends lower frem inexactly (clang emits frem for std::fmod
+// with -fno-math-errno). Replace scalar frem with the acpp fmod builtins.
+inline void replaceFRemWithAcppBuiltins(llvm::Module& M) {
+  llvm::SmallVector<llvm::BinaryOperator*, 8> FRems;
+  for(auto& F : M) {
+    for(auto& BB : F) {
+      for(auto& I : BB) {
+        if(auto* BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          if(BO->getOpcode() == llvm::Instruction::FRem &&
+             (BO->getType()->isFloatTy() || BO->getType()->isDoubleTy())) {
+            FRems.push_back(BO);
+          }
+        }
+      }
+    }
+  }
+
+  for(auto* BO : FRems) {
+    llvm::Type* FloatTy = BO->getType();
+    const char* Name = FloatTy->isFloatTy() ? "__acpp_sscp_fmod_f32" : "__acpp_sscp_fmod_f64";
+    llvm::FunctionCallee Replacement = M.getOrInsertFunction(Name, FloatTy, FloatTy, FloatTy);
+
+    llvm::IRBuilder<> Builder{BO};
+    llvm::Value* Result = Builder.CreateCall(Replacement, {BO->getOperand(0), BO->getOperand(1)});
+    BO->replaceAllUsesWith(Result);
+    BO->eraseFromParent();
+  }
+}
 
 }
 }

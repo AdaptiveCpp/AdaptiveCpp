@@ -211,7 +211,7 @@ if(WITH_LEVEL_ZERO_BACKEND)
     ze/ze_event.cpp
     ze/ze_queue.cpp
     ze/ze_code_object.cpp)
-  
+
   target_include_directories(rt-backend-ze PRIVATE ${HIPSYCL_SOURCE_DIR}/include)
   target_link_libraries(rt-backend-ze PRIVATE acpp-rt -lze_loader)
 
@@ -232,9 +232,64 @@ if(WITH_LEVEL_ZERO_BACKEND)
   endif()
 
   install(TARGETS rt-backend-ze
+        RUNTIME DESTINATION bin/hipSYCL
         LIBRARY DESTINATION lib/hipSYCL
         ARCHIVE DESTINATION lib/hipSYCL)
 endif()
+
+if(WITH_VULKAN_BACKEND)
+  if(${LLVM_VERSION_MAJOR} LESS 19)
+    message(WARNING "Vulkan backend is only supported with LLVM version 19 and later.")
+  endif()
+
+  add_library(rt-backend-vk SHARED
+     vk/vk_allocator.cpp
+     vk/vk_backend.cpp
+     vk/vk_queue.cpp
+     vk/vk_event.cpp
+     vk/vk_code_object.cpp
+     vk/vk_hardware_manager.cpp
+     vk/vk_profiling.cpp)
+  target_include_directories(rt-backend-vk PRIVATE
+                             ${HIPSYCL_SOURCE_DIR}/include
+                             ${ACPP_BINARY_ROOT}/include)
+  target_link_libraries(rt-backend-vk PRIVATE acpp-rt Vulkan::Vulkan)
+
+  # Android NDK doesn't have Vulkan SDK so we need to set those dependencies manually
+  if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    target_include_directories(rt-backend-vk PRIVATE
+                             ${HIPSYCL_SOURCE_DIR}/include
+                             ${ACPP_BINARY_ROOT}/include/
+                             ${ACPP_VULKAN_HPP_PATH}
+                             ${ACPP_VULKAN_HPP_PATH}/Vulkan-Headers/include
+                             ${ACPP_SPIRV_HEADER_PATH}/include
+                         )
+    target_link_libraries(rt-backend-vk PRIVATE SPIRV-Tools-static)
+  else()
+    target_include_directories(rt-backend-vk PRIVATE "${Vulkan_INCLUDE_DIR}")
+    target_link_libraries(rt-backend-vk PRIVATE Vulkan::SPIRV-Tools)
+  endif()
+
+  # Need portability subset beta extension for moltenvk
+  target_compile_definitions(rt-backend-vk PRIVATE -DVK_ENABLE_BETA_EXTENSIONS)
+  if(WITH_SSCP_COMPILER)
+    target_compile_definitions(rt-backend-vk PRIVATE -DHIPSYCL_WITH_SSCP_COMPILER)
+    target_link_libraries(rt-backend-vk PRIVATE llvm-to-clspv)
+  endif()
+
+  target_compile_options(rt-backend-vk PRIVATE ${HIPSYCL_RT_EXTRA_CXX_FLAGS})
+  target_link_libraries(rt-backend-vk PRIVATE ${HIPSYCL_RT_EXTRA_LINKER_FLAGS})
+
+  if(WIN32 AND ACPP_LLVM_COMPONENT AND MSVC)
+    target_compile_options(rt-backend-vk PRIVATE /EHs)
+  endif()
+
+  install(TARGETS rt-backend-vk
+        RUNTIME DESTINATION bin/hipSYCL
+        LIBRARY DESTINATION lib/hipSYCL
+        ARCHIVE DESTINATION lib/hipSYCL)
+
+endif() # WITH_VULKAN_BACKEND
 
 if(WITH_OPENCL_BACKEND)
   include(FetchContent)
@@ -242,18 +297,18 @@ if(WITH_OPENCL_BACKEND)
     GIT_REPOSITORY https://github.com/KhronosGroup/OpenCL-Headers
     GIT_TAG 265df85aec478d14a5c5880d7bb92d7dd52714ef
   )
-  
+
   FetchContent_MakeAvailable(ocl-headers)
-  
+
   add_library(ocl-headers INTERFACE)
   target_include_directories(ocl-headers INTERFACE ${ocl-headers_SOURCE_DIR})
-  
+
   FetchContent_Declare(ocl-cxx-headers
     GIT_REPOSITORY https://github.com/KhronosGroup/OpenCL-CLHPP
     GIT_TAG 67d100e70612341707725b6648ccca4c10b0dc31
   )
   FetchContent_MakeAvailable(ocl-cxx-headers)
-  
+
   add_library(ocl-cxx-headers INTERFACE)
   target_include_directories(ocl-cxx-headers INTERFACE ${ocl-cxx-headers_SOURCE_DIR}/include)
 
@@ -281,12 +336,13 @@ if(WITH_OPENCL_BACKEND)
   if(is_ipo_supported)
     set_property(TARGET rt-backend-ocl PROPERTY INTERPROCEDURAL_OPTIMIZATION True)
   endif()
-  
+
   if(WIN32 AND ACPP_LLVM_COMPONENT AND MSVC)
     target_compile_options(rt-backend-ocl PRIVATE /EHs)
   endif()
 
   install(TARGETS rt-backend-ocl
+        RUNTIME DESTINATION bin/hipSYCL
         LIBRARY DESTINATION lib/hipSYCL
         ARCHIVE DESTINATION lib/hipSYCL)
 endif()
@@ -305,7 +361,7 @@ if(WITH_CPU_BACKEND)
     get_target_property(hipSYCL_OpenMP_CXX_LIBRARIES omp LINK_LIBRARIES)
     string(JOIN " " hipSYCL_OpenMP_CXX_LIBRARIES ${hipSYCL_OpenMP_CXX_LIBRARIES})
     set(hipSYCL_OpenMP_CXX_LIBRARIES "${LIBOMP_LIB_NAME} ${hipSYCL_OpenMP_CXX_LIBRARIES}")
-    
+
     if (MSVC)
       set(OMP_COMPILE_FLAGS "/openmp")
     else()
@@ -318,7 +374,7 @@ if(WITH_CPU_BACKEND)
     # OMP_ROOT and/or OpenMP_ROOT is not defined by default on Mac
     if (APPLE AND NOT DEFINED OpenMP_ROOT AND NOT DEFINED OMP_ROOT)
       execute_process(COMMAND brew list libomp
-      COMMAND grep libomp.a 
+      COMMAND grep libomp.a
       COMMAND sed -E "s/\\/lib\\/.*//"
       OUTPUT_VARIABLE DefaultOMP_ROOT
       OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -352,7 +408,7 @@ if(WITH_CPU_BACKEND)
 
     set(OMP_TARGET OpenMP::OpenMP_CXX)
   endif()
-  
+
   find_path( NUMA_INCLUDE_DIR NAMES numa.h)
   find_library( NUMA_LIBRARY NAMES numa)
 
@@ -364,8 +420,10 @@ if(WITH_CPU_BACKEND)
     target_include_directories(rt-backend-omp PRIVATE ${NUMA_INCLUDE_DIR})
   endif()
 
+  target_compile_definitions(rt-backend-omp PRIVATE -DDEFAULT_VEC_MATH_LIB="${DEFAULT_VEC_MATH_LIB}")
+
   target_include_directories(rt-backend-omp PRIVATE
-    ${HIPSYCL_SOURCE_DIR}/include 
+    ${HIPSYCL_SOURCE_DIR}/include
     ${ACPP_BINARY_ROOT}/include
     ${OMP_INCLUDE_DIR})
 
@@ -382,7 +440,7 @@ if(WITH_CPU_BACKEND)
   if(is_ipo_supported)
     set_property(TARGET rt-backend-omp PROPERTY INTERPROCEDURAL_OPTIMIZATION True)
   endif()
-  
+
   if(WIN32 AND ACPP_LLVM_COMPONENT AND MSVC)
     target_compile_options(rt-backend-omp PRIVATE /EHs)
   endif()
@@ -392,3 +450,56 @@ if(WITH_CPU_BACKEND)
       LIBRARY DESTINATION lib/hipSYCL
       ARCHIVE DESTINATION lib/hipSYCL)
 endif()
+
+if (WITH_METAL_BACKEND)
+  find_path(METAL_INCLUDE_DIR
+    NAMES Metal/Metal.hpp
+    PATHS
+      $ENV{METAL_INCLUDE_DIR}
+      ${METAL_INCLUDE_DIR}
+      /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Metal.framework/Headers
+      /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Library/Frameworks/Metal.framework/Headers
+      /System/Library/Frameworks/Metal.framework/Headers
+    PATH_SUFFIXES include
+  )
+  if(NOT METAL_INCLUDE_DIR)
+    message(STATUS "Metal/Metal.hpp not found, fetching metal-cpp")
+    include(FetchContent)
+    FetchContent_Declare(metal-cpp
+      GIT_REPOSITORY https://github.com/apple/metal-cpp
+      GIT_TAG release/metal-cpp_macOS26_iOS26
+      GIT_SHALLOW ON
+    )
+    FetchContent_MakeAvailable(metal-cpp)
+    set(METAL_INCLUDE_DIR ${metal-cpp_SOURCE_DIR} CACHE PATH "metal-cpp headers" FORCE)
+  endif()
+
+  if(NOT METAL_INCLUDE_DIR)
+    message(FATAL_ERROR "Could not find Metal/Metal.hpp. Please specify METAL_INCLUDE_DIR.")
+  endif()
+
+  add_library(rt-backend-metal SHARED
+    metal/metal_backend.cpp
+    metal/metal_hardware_manager.cpp
+    metal/metal_queue.cpp
+    metal/metal_allocator.cpp
+    metal/metal_code_object.cpp
+    metal/metal_event.cpp)
+
+  target_include_directories(rt-backend-metal PRIVATE
+    ${HIPSYCL_SOURCE_DIR}/include
+    ${ACPP_BINARY_ROOT}/include
+    ${METAL_INCLUDE_DIR}
+    )
+
+  target_compile_definitions(rt-backend-metal PRIVATE -DHIPSYCL_WITH_SSCP_COMPILER)
+  target_link_libraries(rt-backend-metal PRIVATE llvm-to-metal)
+
+  target_link_libraries(rt-backend-metal PRIVATE acpp-rt)
+  target_link_libraries(rt-backend-metal PRIVATE "-framework Metal" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" )
+
+  install(TARGETS rt-backend-metal
+      RUNTIME DESTINATION bin/hipSYCL
+      LIBRARY DESTINATION lib/hipSYCL
+      ARCHIVE DESTINATION lib/hipSYCL)
+endif ()

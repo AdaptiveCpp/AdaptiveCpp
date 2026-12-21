@@ -113,7 +113,14 @@ HIPSYCL_SSCP_BUILTIN float __acpp_sscp_frexp_f32(float x, __acpp_int32* y ) { re
 HIPSYCL_SSCP_BUILTIN double __acpp_sscp_frexp_f64(double x, __acpp_int32* y) { return __spirv_ocl_frexp(x, y); }
 
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN2(hypot)
-HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(ilogb)
+__acpp_int32 __spirv_ocl_ilogb(float);
+__acpp_int32 __spirv_ocl_ilogb(double);
+HIPSYCL_SSCP_BUILTIN __acpp_int32 __acpp_sscp_ilogb_f32(float x) {
+  return __spirv_ocl_ilogb(x);
+}
+HIPSYCL_SSCP_BUILTIN __acpp_int32 __acpp_sscp_ilogb_f64(double x) {
+  return __spirv_ocl_ilogb(x);
+}
 
 float __spirv_ocl_ldexp(float x, __acpp_int32 k);
 double __spirv_ocl_ldexp(double x, __acpp_int32 k);
@@ -178,6 +185,16 @@ HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(round)
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(rsqrt)
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(sqrt)
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(sin)
+float __spirv_ocl_sincos(float, float*);
+double __spirv_ocl_sincos(double, double*);
+HIPSYCL_SSCP_BUILTIN void __acpp_sscp_sincos_f32(float x, float* sinval,
+                                                 float* cosval) {
+  *sinval = __spirv_ocl_sincos(x, cosval);
+}
+HIPSYCL_SSCP_BUILTIN void __acpp_sscp_sincos_f64(double x, double* sinval,
+                                                 double* cosval) {
+  *sinval = __spirv_ocl_sincos(x, cosval);
+}
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(sinh)
 
 HIPSYCL_SSCP_BUILTIN float __acpp_sscp_sinpi_f32(float x) { return __acpp_sscp_sin_f32(x * PI); }
@@ -185,4 +202,5 @@ HIPSYCL_SSCP_BUILTIN double __acpp_sscp_sinpi_f64(double x) { return __acpp_sscp
 
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(tan)
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(tanh)
+HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(tanpi)
 HIPSYCL_SSCP_MAP_BUILTIN_TO_SPIRV_BUILTIN(trunc)

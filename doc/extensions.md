@@ -101,6 +101,17 @@ struct target_is_cpu;
 /// Return type: bool
 struct target_is_gpu;
 
+/// Returns whether the SPIR-V consumer accepts native fp32 atomic fetch_add,
+/// fetch_min and fetch_max instructions in global and local memory. Only known on
+/// the SPIR-V compiler backend when the runtime backend provides it (currently only
+/// OpenCL provides it from the cl_ext_float_atomics).
+/// Return type: bool
+struct target_has_spirv_native_fp32_atomics;
+
+/// Same as target_has_spirv_native_fp32_atomics for fp64 atomics.
+/// Return type: bool
+struct target_has_spirv_native_fp64_atomics;
+
 /// Returns the AdaptiveCpp runtime backend that is managing the execution of this kernel.
 /// Return type: int (sycl::backend cast to int)
 struct runtime_backend;
@@ -815,3 +826,28 @@ Example:
   sycl::free(p, q);
 
 ```
+
+### `ACPP_EXT_DEVICE_FREE_MEMORY`
+
+Adds a device aspect and device information descriptor for querying the backend-reported amount of free device memory.
+
+This extension does not need to be enabled explicitly and is always available. However, support depends on the device backend. Applications should check `sycl::aspect::AdaptiveCpp_free_memory` before querying the value.
+
+The returned value is an estimate reported by the backend/runtime and does not guarantee that an allocation of this size will succeed.
+
+Example:
+
+```cpp
+sycl::device dev = q.get_device();
+
+if(dev.has(sycl::aspect::AdaptiveCpp_free_memory)) {
+  std::size_t free_memory =
+      dev.get_info<sycl::info::device::AdaptiveCpp_free_memory>();
+
+  // Use free_memory for device selection or diagnostics.
+}
+```
+
+Calling `get_info<sycl::info::device::AdaptiveCpp_free_memory>()` on a device that does not have `sycl::aspect::AdaptiveCpp_free_memory` throws a `sycl::exception` with `sycl::errc::feature_not_supported`.
+
+Currently implemented for CUDA and HIP.

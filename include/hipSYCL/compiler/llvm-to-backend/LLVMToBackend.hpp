@@ -12,9 +12,11 @@
 #define HIPSYCL_LLVM_TO_BACKEND_HPP
 
 #ifndef _WIN32
-#define ACPP_BACKEND_API_EXPORT
+#define ACPP_BACKEND_API_EXPORT __attribute__((visibility("default")))
+#define ACPP_DEFAULT_VISIBILITY __attribute__((visibility("default")))
 #else
 #define ACPP_BACKEND_API_EXPORT __declspec(dllexport)
+#define ACPP_DEFAULT_VISIBILITY 
 #endif
 
 // Note: This file should not include any LLVM headers or include
@@ -47,7 +49,7 @@ struct KernelStats {
   bool IsFreeOfIndirectAccess;
 };
 
-class LLVMToBackendTranslator {
+class ACPP_DEFAULT_VISIBILITY LLVMToBackendTranslator {
 public:
   LLVMToBackendTranslator(int S2IRConstantCurrentBackendId,
     const std::vector<std::string>& OutliningEntrypoints,
@@ -202,6 +204,10 @@ protected:
   // This assumes that To has been created with a matching function signature from From,
   // including function and parameter attributes.
   virtual void migrateKernelProperties(llvm::Function* From, llvm::Function* To) = 0;
+
+  void enableModuleStateDumping(llvm::Module &M, const std::string &PipelineStage,
+                                     const std::string &Kernels);
+  void enableModuleStateDumping(llvm::Module &M, const std::string &PipelineStage);
 
   void registerError(const std::string& E) {
     Errors.push_back(E);

@@ -5,9 +5,10 @@
 ## Operating system support
 
 Operating system support currently strongly focuses on Linux.
-On Mac, only the CPU backend is expected to work. For the generic JIT compilation flow, we recommend [linking AdaptiveCpp into LLVM using a 2-stage build](#building-an-llvm-toolchain-with-adaptivecpp-linked-in-experimental-but-also-for-windows).
+On Mac, the CPU backend and the experimental [Metal backend](install-metal.md) are supported. For the generic JIT compilation flow, we recommend [linking AdaptiveCpp into LLVM using a 2-stage build](#building-an-llvm-toolchain-with-adaptivecpp-linked-in-experimental-but-also-for-windows).
 Windows support with CPU and CUDA backends is expected to work when [linking AdaptiveCpp into LLVM](#building-an-llvm-toolchain-with-adaptivecpp-linked-in-experimental-but-also-for-windows).
 For Windows, you may also [download](https://nightly.link/AdaptiveCpp/AdaptiveCpp/workflows/windows-acppllvm/develop/AdaptiveCpp-LLVM20-Win.zip) nightly binaries for AdaptiveCpp from the `develop` branch.
+The project can also be cross compiled for Android for use on the CPU OMP backend and experimental [Vulkan backend](install-vulkan.md).
 
 ## Installation from source (Linux)
 
@@ -16,9 +17,10 @@ In order to successfully build and install AdaptiveCpp, the following dependenci
 
 * python 3 (for the `acpp` compiler driver)
 * `cmake`
-* the Boost C++ libraries (in particular, `boost.test` for the unit tests)
+* the Boost C++ libraries (only `boost.test` for the unit tests)
     * it may be helpful to set the `BOOST_ROOT` `cmake` variable to the path to the root directory of Boost you wish to use if `cmake` does not find it automatically
     * **Note for boost 1.78 users:** There seems to be a bug in the build system for boost 1.78, causing the compiled fiber and context libraries not to be copied to the installation directory. You will have to copy these libraries manually to the installation directory. In binary packages from some distribution repositories this issue is fixed. You might be only affected when building boost manually from source.
+    * **Note for boost 1.87 and 1.88 users**: When compiling SYCL applications that use `Boost.Math`, these versions incorrectly enable SYCL-specific code paths, which can cause compilation errors. Use Boost < 1.87 or >= 1.89 instead.
 
 In addition, the various supported [compilation flows](compilation.md) and programming models have additional requirements:
 
@@ -50,12 +52,12 @@ Advanced users may want to customize their installation more, or use features th
 | Compilation flow | Target hardware | Short description | Requirements |
 |------------------|-------------------|-------------------|-------------------|
 | `omp.library-only` | Any CPU | OpenMP CPU backend | Any OpenMP compiler |
-| `omp.accelerated` | Any CPU supported by LLVM | OpenMP CPU backend (compiler-accelerated)| LLVM* >= 15 and LLVM* <= 20|
-| `cuda.integrated-multipass` | NVIDIA GPUs | CUDA backend (clang)| CUDA >= 10, LLVM* >= 15 and LLVM* <= 20|
-| `cuda.explicit-multipass` | NVIDIA GPUs | CUDA backend (clang, can be targeted simultaneously with other backends) | CUDA >= 10, LLVM* >= 15 and LLVM* <= 20 |
+| `omp.accelerated` | Any CPU supported by LLVM | OpenMP CPU backend (compiler-accelerated)| LLVM* >= 15 and LLVM* <= 22|
+| `cuda.integrated-multipass` | NVIDIA GPUs | CUDA backend (clang)| CUDA >= 10, LLVM* >= 15 and LLVM* <= 22|
+| `cuda.explicit-multipass` | NVIDIA GPUs | CUDA backend (clang, can be targeted simultaneously with other backends) | CUDA >= 10, LLVM* >= 15 and LLVM* <= 22 |
 | `cuda-nvcxx` | NVIDIA GPUs | CUDA backend (nvc++) | Latest NVIDIA HPC SDK |
-| `hip.integrated-multipass` | AMD GPUs (supported by ROCm) | HIP backend (clang) | ROCm >= 4.0, LLVM* >= 15 and LLVM* <= 20 |
-| `generic` | NVIDIA, AMD, Intel GPUs, OpenCL SPIR-V devices | Generic single-pass compiler | LLVM* >= 15 and LLVM* <= 20. When dispatching kernels to AMD hardware, ROCm >= 5.3 is recommended and LLVM must be <= the ROCm LLVM version. When dispatching to NVIDIA, clang needs nvptx64 backend enabled. AdaptiveCpp runtime backends for the respective target hardware need to be available. |
+| `hip.integrated-multipass` | AMD GPUs (supported by ROCm) | HIP backend (clang) | ROCm >= 4.0, LLVM* >= 15 and LLVM* <= 22 |
+| `generic` | NVIDIA, AMD, Intel GPUs, OpenCL SPIR-V devices, Apple GPUs (experimental) | Generic single-pass compiler | LLVM* >= 15 and LLVM* <= 22. When dispatching kernels to AMD hardware, ROCm >= 5.3 is recommended and LLVM must be <= the ROCm LLVM version. When dispatching to NVIDIA, clang needs nvptx64 backend enabled. AdaptiveCpp runtime backends for the respective target hardware need to be available. For Apple GPUs, see [Metal installation instructions](install-metal.md). |
 
 \* AdaptiveCpp does not support development versions of LLVM, only official releases are supported.
 
@@ -88,6 +90,14 @@ Follow [these](install-spirv.md) instructions.
 #### SPIR-V/OpenCL (skip if you don't need SPIR-V/OpenCL support)
 
 Follow [these](install-ocl.md) instructions.
+
+#### Metal (skip if you don't need Metal support, macOS only)
+
+Follow [these](install-metal.md) instructions. Note that this is an experimental backend.
+
+#### Vulkan (skip if you don't need Vulkan support)
+
+Follow [these](install-vulkan.md) instructions. Note that this is an experimental backend.
 
 #### Building and installing 
 
@@ -140,7 +150,7 @@ The default installation prefix is `/usr/local`. Change this to your liking.
 * See the ROCm [installation instructions](install-rocm.md) instructions.
 
 
-#### Building an LLVM toolchain with AdaptiveCpp linked in (experimental, but also for Windows)
+#### Building an LLVM toolchain with AdaptiveCpp linked in (necessary for Windows)
 
 Another advanced installation procedure is to build AdaptiveCpp as part of LLVM.
 This makes it easy to ship a full AdaptiveCpp installation with all dependencies.
@@ -226,12 +236,17 @@ Any changes to the AdaptiveCpp CMake configuration flags should be of the form `
 
 ## Installation from source (Mac)
 
-On Mac, only the CPU backends are supported. The required steps are analogous to Linux, however you may require `LLVM_DIR` to be set to the location of the `cmake` files LLVM ships with. For instance, with a `Homebrew` installation of LLVM 20.1.2, `LLVM_DIR=/opt/homebrew/Cellar/llvm/20.1.2/lib/cmake/llvm`.
+On Mac, the OpenMP backend for CPUs and the Metal backend for Apple GPUs are supported.
+
+The required steps to build AdaptiveCpp are analogous to Linux, however you may require `LLVM_DIR` to be set to the location of the `cmake` files LLVM ships with. For instance, with a `Homebrew` installation of LLVM 20.1.2, `LLVM_DIR=/opt/homebrew/Cellar/llvm/20.1.2/lib/cmake/llvm`.
 
 To enable support for the generic JIT compiler, you may want to refer to the [2-stage build](#using-a-2-stage-build-mac) detailed above.
 
 ## Installation from source (Windows)
 
-For experimental building on Windows (CPU and CUDA backends) see the corresponding [wiki](https://github.com/AdaptiveCpp/AdaptiveCpp/wiki/Using-AdaptiveCpp-on-Windows).
-The `omp.accelerated` and `generic` compilation flows are only supported when [building AdaptiveCpp as part of LLVM](#building-an-llvm-toolchain-with-adaptivecpp-linked-in-experimental-but-also-for-windows) (see above).
+Windows, via `omp.accelerated` and `generic` compilation flows, is only supported when [building AdaptiveCpp as part of LLVM](#building-an-llvm-toolchain-with-adaptivecpp-linked-in-experimental-but-also-for-windows) (see above). Supported backends and devices on Windows include OpenMP (host CPU), CUDA (NVIDIA GPUs), HIP (AMD GPUs) and OpenCL (Intel GPUs).
 
+## Installation from source (Android)
+
+AdaptiveCpp can be cross compiled to support OpenMP(host CPU) and Vulkan backends through `generic` compilation flow. This is a complicated process,
+see [Android cross compilation instructions](install-android.md) for the full list of required steps.

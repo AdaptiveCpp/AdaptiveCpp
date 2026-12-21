@@ -15,6 +15,7 @@
 #include "hipSYCL/runtime/ocl/ocl_allocator.hpp"
 #include "hipSYCL/runtime/ocl/ocl_hardware_manager.hpp"
 #include "hipSYCL/runtime/settings.hpp"
+#include "hipSYCL/common/stable_running_hash.hpp"
 
 #include <CL/cl.h>
 #include <CL/opencl.hpp>
@@ -153,11 +154,11 @@ bool should_include_device(const std::string& dev_name, const cl::Device& dev) {
       info_query<CL_DEVICE_SVM_CAPABILITIES, cl_device_svm_capabilities>(dev);
 
   bool has_usm_extension = info_query<CL_DEVICE_EXTENSIONS, std::string>(dev).find("cl_intel_unified_shared_memory") != std::string::npos;
-  bool has_system_svm = cap & CL_DEVICE_SVM_FINE_GRAIN_SYSTEM;
+  bool has_svm = cap & CL_DEVICE_SVM_COARSE_GRAIN_BUFFER;
 
-  if(!has_usm_extension && !has_system_svm) {
+  if(!has_usm_extension && !has_svm) {
     HIPSYCL_DEBUG_WARNING << "ocl_hardware_manager: OpenCL device '" << dev_name
-                          << "' does not support USM extensions or system SVM. "
+                          << "' does not support USM extensions or SVM. "
                              "Allocations are not possible; hiding device. Set "
                              "ACPP_RT_OCL_SHOW_ALL_DEVICES=1 "
                              "to override."
@@ -174,7 +175,9 @@ ocl_hardware_context::ocl_hardware_context(const cl::Device &dev,
                                            const cl::Context &ctx, int dev_id,
                                            int platform_id)
     : _dev_id{dev_id}, _platform_id{platform_id}, _ctx{ctx}, _dev{dev},
-      _alloc{}, _has_intel_extension_profile{false} {
+      _platform_name{platform_info_query<CL_PLATFORM_NAME, std::string>(_dev)}, _alloc{},
+      _has_intel_extension_profile{false},
+      _has_native_fp32_atomics{false}, _has_native_fp64_atomics{false} {
   std::string platform_name =
       platform_info_query<CL_PLATFORM_NAME, std::string>(_dev);
 
@@ -182,6 +185,44 @@ ocl_hardware_context::ocl_hardware_context(const cl::Device &dev,
     _has_intel_extension_profile = true;
   std::string extensions = info_query<CL_DEVICE_EXTENSIONS, std::string>(dev);
   _has_cl_khr_priority_hints_extension = (extensions.find("cl_khr_priority_hints") != std::string::npos);
+  _has_cl_khr_subgroup_extended_types_extension = (extensions.find("cl_khr_subgroup_extended_types") != std::string::npos);
+#ifdef CL_DEVICE_SINGLE_FP_ATOMIC_CAPABILITIES_EXT
+  if(extensions.find("cl_ext_float_atomics") != std::string::npos) {
+    // Only rely on native float atomics when all of cl_ext_float_atomics
+    // capability bitmask is available for the type.
+    // TODO: Expose the individual capability bits (per operation and address
+    // space) so that partial support can still use the native instructions.
+    constexpr cl_device_fp_atomic_capabilities_ext required_caps =
+        CL_DEVICE_GLOBAL_FP_ATOMIC_LOAD_STORE_EXT |
+        CL_DEVICE_GLOBAL_FP_ATOMIC_ADD_EXT | CL_DEVICE_GLOBAL_FP_ATOMIC_MIN_MAX_EXT |
+        CL_DEVICE_LOCAL_FP_ATOMIC_LOAD_STORE_EXT |
+        CL_DEVICE_LOCAL_FP_ATOMIC_ADD_EXT | CL_DEVICE_LOCAL_FP_ATOMIC_MIN_MAX_EXT;
+    auto has_all_caps = [&](cl_device_info param) {
+      cl_device_fp_atomic_capabilities_ext caps = 0;
+      if(dev.getInfo(param, &caps) != CL_SUCCESS)
+        return false;
+      return (caps & required_caps) == required_caps;
+    };
+    _has_native_fp32_atomics = has_all_caps(CL_DEVICE_SINGLE_FP_ATOMIC_CAPABILITIES_EXT);
+    _has_native_fp64_atomics = has_all_caps(CL_DEVICE_DOUBLE_FP_ATOMIC_CAPABILITIES_EXT);
+  }
+#endif
+
+  common::stable_running_hash uid_hash;
+  // add PCI bus info to the hash if defined
+#ifdef CL_DEVICE_PCI_BUS_INFO_KHR
+  if(extensions.find("cl_khr_pci_bus_info") != std::string::npos) {
+    cl_device_pci_bus_info_khr pci{};
+    if(dev.getInfo(CL_DEVICE_PCI_BUS_INFO_KHR, &pci) == CL_SUCCESS)
+      uid_hash(&pci, sizeof(pci));
+  }
+#endif
+  // add vendor and device names to the hash
+  std::string vendor = info_query<CL_DEVICE_VENDOR, std::string>(dev);
+  std::string name = info_query<CL_DEVICE_NAME, std::string>(dev);
+  uid_hash(vendor.data(), vendor.size());
+  uid_hash(name.data(), name.size());
+  _device_uid = uid_hash.get_current_hash();
 }
 
 bool ocl_hardware_context::is_cpu() const {
@@ -205,7 +246,7 @@ std::string ocl_hardware_context::get_device_name() const {
 }
 
 std::string ocl_hardware_context::get_vendor_name() const {
-  return info_query<CL_DEVICE_NAME, std::string>(_dev);
+  return info_query<CL_DEVICE_VENDOR, std::string>(_dev);
 }
 
 std::string ocl_hardware_context::get_device_arch() const {
@@ -220,6 +261,36 @@ bool ocl_hardware_context::has_cl_khr_priority_hints_extension() const {
   return _has_cl_khr_priority_hints_extension;
 }
 
+bool ocl_hardware_context::has_native_fp32_atomics() const {
+  return _has_native_fp32_atomics;
+}
+
+bool ocl_hardware_context::has_native_fp64_atomics() const {
+  return _has_native_fp64_atomics;
+}
+
+uint64_t ocl_hardware_context::get_device_uid() const {
+  return _device_uid;
+}
+
+bool ocl_hardware_context::has_cl_khr_subgroup_extended_types_extension() const {
+  return _has_cl_khr_subgroup_extended_types_extension;
+}
+
+bool ocl_hardware_context::target_prefers_builtin_ids() const {
+  // This enables lowering to high level SPIR-V builtin IDs, such as
+  // get_local_linear_id(). This can be used to whitelist specific
+  // platforms / targets if it is known to be beneficial.
+  // Intel CPU OpenCL has a get_local_linear_id() related bug:
+  // https://github.com/intel/llvm/issues/23541
+  // PoCL kernel compiler for cpu target has local_linear_id dependent
+  // optimization, so we opt for it.
+  if (_platform_name == "Portable Computing Language" && is_cpu())
+    return true;
+
+  // Other platforms can be whitelisted here if found beneficial.
+  return false;
+}
 
 bool ocl_hardware_context::has(device_support_aspect aspect) const {
   switch (aspect) {
@@ -285,6 +356,15 @@ bool ocl_hardware_context::has(device_support_aspect aspect) const {
 #endif
     break;
   case device_support_aspect::work_item_independent_forward_progress:
+    return false;
+    break;
+  case device_support_aspect::fp64:
+    return true;
+    break;
+  case device_support_aspect::atomic64:
+    return true;
+    break;
+  case device_support_aspect::free_memory:
     return false;
     break;
   }
@@ -506,6 +586,9 @@ std::size_t ocl_hardware_context::get_property(device_uint_property prop) const 
   case device_uint_property::queue_priority_range_high:
     return _has_cl_khr_priority_hints_extension ? -1 : 0;
     break;
+  case device_uint_property::free_memory:
+    return 0;
+    break;
   }
   assert(false && "Invalid device property");
   std::terminate();
@@ -527,7 +610,7 @@ ocl_hardware_context::get_property(device_uint_list_property prop) const {
         get_property(device_uint_property::max_num_sub_groups);
     std::size_t max_group_size =
         get_property(device_uint_property::max_group_size);
-    
+
     auto min_bound = 1;
     auto max_bound = std::max(max_num_sub_groups, max_group_size);
 
@@ -590,6 +673,17 @@ void ocl_hardware_context::init_allocator(ocl_hardware_manager *mgr) {
                                "falling back to fine-grained system SVM. USM "
                                "pointer info queries have limited support."
                             << std::endl;
+    } else {
+      _usm_provider = ocl_usm::from_coarse_grained_svm(mgr, _dev_id);
+      if(_usm_provider->is_available()) {
+        HIPSYCL_DEBUG_WARNING
+            << "OpenCL device " << get_device_name()
+            << " does not support Intel USM extensions nor fine-grained system "
+               "SVM, "
+               "falling back to coarse-grained SVM. Host and shared USM is not "
+               "available. Limitations in multi-device scenarios may apply."
+            << std::endl;
+      }
     }
   }
   if(!_usm_provider->is_available()) {
@@ -631,7 +725,7 @@ ocl_hardware_manager::ocl_hardware_manager()
 
   int global_device_index = 0;
   for(const auto& p : platforms) {
-    
+
     std::string platform_name;
     err = p.getInfo(CL_PLATFORM_NAME, &platform_name);
     if(err != CL_SUCCESS) {

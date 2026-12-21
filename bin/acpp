@@ -526,7 +526,7 @@ class acpp_config:
                                    Uses Minicoro for nd_range parallel_for support.
                - omp.accelerated: Uses clang as host compiler to enable compiler support
                                   for nd_range parallel_for (see --acpp-use-accelerated-cpu).
-      * cuda - CUDA backend
+      * cuda - Legacy CUDA interoperability backend
                Requires specification of targets of the form sm_XY,
                e.g. sm_70 for Volta, sm_60 for Pascal
                Backend Flavors:
@@ -536,7 +536,7 @@ class acpp_config:
                                            multipass mode.
       * cuda-nvcxx - CUDA backend with nvc++. Target specification is optional;
                if given requires the format ccXY.
-      * hip  - HIP backend
+      * hip  - Legacy HIP interoperability backend
                Requires specification of targets of the form gfxXYZ,
                e.g. gfx906 for Vega 20, gfx900 for Vega 10
                Backend Flavors:
@@ -606,6 +606,8 @@ class acpp_config:
       'is-export-all' : option("--acpp-export-all", "ACPP_EXPORT_ALL", "default-export-all",
 """  (Experimental) Treat all functions implicitly as SYCL_EXTERNAL. Only supported with generic target.
   This currently only works with translation units that include the sycl.hpp header."""),
+      'no-warn-legacy-flows' : option("--acpp-no-warn-legacy-flows", "ACPP_NO_WARN_LEGACY_FLOWS", "default-no-warn-legacy-flows",
+"""  Do not warn when the old 'hip' and 'cuda' targets are used."""),
       'pcuda' : option("--acpp-pcuda", "ACPP_PCUDA", "default-pcuda",
 """  Enable AdaptiveCpp portable CUDA (PCUDA) support as input language.
   This is *exclusively* supported with --acpp-targets=generic."""),
@@ -1121,6 +1123,13 @@ class acpp_config:
       return self._is_flag_set("is-dryrun")
     except OptionNotSet:
       return False
+    
+  @property
+  def no_warn_legacy_flows(self):
+    try:
+      return self._is_flag_set("no-warn-legacy-flows")
+    except OptionNotSet:
+      return False
 
   @property
   def is_dryrun_only_std_flags(self):
@@ -1259,7 +1268,7 @@ class acpp_config:
 
   @property
   def source_file_arguments(self):
-    source_file_endings = set([".cpp", ".cxx", ".c++", ".cc", ".c", ".hip", ".cu", ".sycl"])
+    source_file_endings = set([".cpp", ".cxx", ".c++", ".cc", ".c", ".hip", ".cu", ".sycl", ".cppm", ".cxxm", ".ccm", ".c++m", ".ixx", ".h", ".hpp", ".hxx"])
     source_files = []
     for arg in self.forwarded_compiler_arguments:
       if not arg.startswith("-"):
@@ -1283,13 +1292,14 @@ def filter_cmd_args(command, verbose = False):
   new_cmd = []
 
   whitelist = [
-    "-I", "-D", "-W", "-std=","-pedantic-errors"
+    "-I", "-D", "-W", "-std=","-pedantic-errors", "-isystem", "-o"
   ]
 
-  # you can cheat the handling of -I<include> & -I <include> by treating
-  # enable_next first with "-I " as matcher then the other with "-I" matcher
+  # Flags whose value can arrive as a separate argument ("-I", "include"),
+  # so the argument after them has to be kept as well. Compared exactly:
+  # the glued forms ("-Iinclude", "-DFOO=1") are covered by the whitelist.
   whitelist_enable_next = [
-    "-isystem", "-o", "-c", "-I "
+    "-isystem", "-o", "-c", "-I", "-D"
   ]
 
   add_next_arg = True # to add clang call
@@ -1299,11 +1309,10 @@ def filter_cmd_args(command, verbose = False):
       add_next_arg = False
       continue
 
-    for w in whitelist_enable_next:
-      if arg.startswith(w):
-        new_cmd.append(arg)
-        add_next_arg = True
-        continue
+    if arg in whitelist_enable_next:
+      new_cmd.append(arg)
+      add_next_arg = True
+      continue
 
     for w in whitelist:
       if arg.startswith(w):
@@ -2004,6 +2013,17 @@ class compiler:
                       "simultaneously in non-explicit multipass; enabling explicit "
                       "multipass compilation.")
         self._is_explicit_multipass = True
+    
+    if "hip" in self._targets or "cuda" in self._targets:
+      if config.has_plugin_sscp_compiler:
+        if not config.no_warn_legacy_flows:
+          print_warning("The 'hip' and 'cuda' compilation flows are not typically useful outside "
+                        "of specific interoperability use cases or applications that have "
+                        "been engineered specifically around them (e.g. GROMACS)."
+                        "\n\nFor all other use cases, they may not result in best performance!\n\n"
+                        "Please use 'generic' target for better performance, portability, and usability!\n"
+                        "(use --acpp-no-warn-legacy-flows to silence this warning)")
+
     if self._is_pcuda and "generic" not in self._targets:
       raise RuntimeError("PCUDA support requires generic target.")
 
@@ -2312,11 +2332,17 @@ class compiler:
       file_replacement_map[s] = outfile
 
     result_args = []
+    consume_next = False
     for arg in args:
       if arg in file_replacement_map:
         result_args.append(file_replacement_map[arg])
       else:
-        result_args.append(arg)
+        if arg == "-include":
+          consume_next = True
+        elif consume_next:
+          consume_next = False
+        else:
+          result_args.append(arg)
     
     return result_args
 
@@ -2505,7 +2531,7 @@ if __name__ == '__main__':
         sys.exit(0)
       elif arg.startswith("-fsycl"):
         raise RuntimeError("The {} flag is a component from a different SYCL implementation. "
-              "This flag is neither neither needed nor meaningful for AdaptiveCpp. "
+              "This flag is neither needed nor meaningful for AdaptiveCpp. "
               "Its use is unsupported.".format(arg))
 
     if not config.is_pure_linking_stage():

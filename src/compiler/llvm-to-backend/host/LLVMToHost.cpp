@@ -24,11 +24,14 @@
 #include "hipSYCL/glue/llvm-sscp/jit-reflection/queries.hpp"
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
@@ -68,6 +71,44 @@ std::string get_macos_version() {
     return {};
   }
   return std::string{buff};
+}
+
+std::string get_macos_sdk_path() {
+  auto xcrun = llvm::sys::findProgramByName("xcrun");
+  if(!xcrun) return {};
+
+  llvm::SmallVector<char, 64> tmpFile;
+  int fd = -1;
+  if(auto ec = llvm::sys::fs::createTemporaryFile("acpp-xcrun", "txt", fd, tmpFile))
+    return {};
+  llvm::StringRef tmpName(tmpFile.data());
+
+  // xcrun --show-sdk-path > tmp
+  llvm::SmallVector<std::optional<llvm::StringRef>, 3> redirects;
+  redirects.push_back(std::nullopt);      // stdin
+  redirects.push_back(tmpName);           // stdout -> file
+  redirects.push_back(std::nullopt);      // stderr
+
+  llvm::SmallVector<llvm::StringRef, 4> args{
+    *xcrun, "--show-sdk-path"
+  };
+
+  int rc = hipsycl::compiler::executeAndWait(*xcrun, args, std::nullopt, redirects);
+  if(rc != 0) {
+    llvm::sys::fs::remove(tmpName);
+    return {};
+  }
+
+  auto bufOrErr = llvm::MemoryBuffer::getFile(tmpName);
+  llvm::sys::fs::remove(tmpName);
+  if(!bufOrErr) return {};
+
+  std::string s = bufOrErr.get()->getBuffer().str();
+
+  // trim whitespace/newline
+  while(!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+    s.pop_back();
+  return s;
 }
 
 }
@@ -110,7 +151,7 @@ bool LLVMToHostTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
           ->addOperand(llvm::MDTuple::get(M.getContext(), Operands));
 
       F->setLinkage(llvm::GlobalValue::LinkageTypes::ExternalLinkage);
-      
+
 #ifdef _WIN32
       // Windows exceptions..
       F->setPersonalityFn(nullptr);
@@ -143,29 +184,78 @@ bool LLVMToHostTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
       GV.setLinkage(llvm::GlobalValue::LinkageTypes::InternalLinkage);
   }
 
-  llvm::ModulePassManager MPM;
-  PH.ModuleAnalysisManager->clear(); // for some reason we need to reset the analyses... otherwise
-                                     // we get a crash at IPSCCP
-
-  PH.PassBuilder->registerAnalysisRegistrationCallback([](llvm::ModuleAnalysisManager &MAM) {
-    MAM.registerPass([] { return SplitterAnnotationAnalysis{}; });
-  });
-  PH.PassBuilder->registerModuleAnalyses(*PH.ModuleAnalysisManager);
-
-  registerCBSPipeline(MPM, hipsycl::compiler::OptLevel::O3, true);
-  HIPSYCL_DEBUG_INFO << "LLVMToHostTranslator: Done registering\n";
-
-  llvm::FunctionPassManager FPM;
-  FPM.addPass(HostKernelWrapperPass{KnownLocalMemSize, KnownGroupSizeX, KnownGroupSizeY, KnownGroupSizeZ});
-  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM)));
-
-  MPM.run(M, *PH.ModuleAnalysisManager);
+  if(auto* Barrier = M.getFunction("__acpp_cbs_barrier")) {
+#if LLVM_VERSION_MAJOR >= 16
+    Barrier->setMemoryEffects(llvm::MemoryEffects::unknown());
+#else
+    Barrier->removeFnAttr(llvm::Attribute::ReadNone);
+    Barrier->removeFnAttr(llvm::Attribute::ReadOnly);
+    Barrier->removeFnAttr(llvm::Attribute::WriteOnly);
+    Barrier->removeFnAttr(llvm::Attribute::ArgMemOnly);
+    Barrier->removeFnAttr(llvm::Attribute::InaccessibleMemOnly);
+    Barrier->removeFnAttr(llvm::Attribute::InaccessibleMemOrArgMemOnly);
+#endif
+  }
+  
   HIPSYCL_DEBUG_INFO << "LLVMToHostTranslator: Done toBackendFlavor\n";
+  return true;
+}
+
+bool LLVMToHostTranslator::optimizeFlavoredIR(llvm::Module& M, PassHandler& PH) {
+  assert(PH.PassBuilder);
+  assert(PH.ModuleAnalysisManager);
+
+  // silence optimization remarks,..
+  M.getContext().setDiagnosticHandlerCallBack(
+#if LLVM_VERSION_MAJOR >= 19
+      [](const llvm::DiagnosticInfo *DI, void *Context) {
+        llvm::DiagnosticPrinterRawOStream DP(llvm::errs());
+        if (DI->getSeverity() == llvm::DS_Error) {
+          llvm::errs() << "LLVMToBackend: Error: ";
+          DI->print(DP);
+          llvm::errs() << "\n";
+        }
+      });
+#else
+      [](const llvm::DiagnosticInfo &DI, void *Context) {
+        llvm::DiagnosticPrinterRawOStream DP(llvm::errs());
+        if (DI.getSeverity() == llvm::DS_Error) {
+          llvm::errs() << "LLVMToBackend: Error: ";
+          DI.print(DP);
+          llvm::errs() << "\n";
+        }
+      });
+#endif
+
+  llvm::ModulePassManager MPM =
+      PH.PassBuilder->buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1);
+  MPM.run(M, *PH.ModuleAnalysisManager);
+
   return true;
 }
 
 bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule,
                                                     std::string &out) {
+
+  withPassBuilderAndMAM([&](llvm::PassBuilder &PB, llvm::ModuleAnalysisManager &MAM) {
+    llvm::ModulePassManager MPM;
+    PB.registerAnalysisRegistrationCallback([](llvm::ModuleAnalysisManager &MAM) {
+      MAM.registerPass([] { return SplitterAnnotationAnalysis{}; });
+    });
+    PB.registerModuleAnalyses(MAM);
+
+    registerCBSPipeline(MPM, hipsycl::compiler::OptLevel::O3, true);
+    HIPSYCL_DEBUG_INFO << "LLVMToHostTranslator: Done registering\n";
+
+    llvm::FunctionPassManager FPM;
+    FPM.addPass(HostKernelWrapperPass{KnownLocalMemSize, KnownGroupSizeX, KnownGroupSizeY,
+                                      KnownGroupSizeZ});
+    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM)));
+
+    MPM.run(FlavoredModule, MAM);
+  });
+
+  enableModuleStateDumping(FlavoredModule, "CBS");
 
   llvm::SmallVector<char> InputFile;
   int InputFD;
@@ -211,7 +301,7 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
     llvm::raw_fd_ostream InputStream{InputFD, true};
 
     llvm::WriteBitcodeToFile(FlavoredModule, InputStream);
-    
+
     if(InputStream.error()) {HIPSYCL_DEBUG_ERROR << "Error while writing" << InputStream.error().message() << '\n'; }
     InputStream.flush();
     if(InputStream.error()) {HIPSYCL_DEBUG_ERROR << "Error while flushing" << InputStream.error().message() << '\n'; }
@@ -250,7 +340,9 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
     LlcInvocation.push_back(LlcCpuFlag);
 
   if(IsFastMath) {
+#if LLVM_VERSION_MAJOR < 22
     LlcInvocation.push_back("--enable-unsafe-fp-math");
+#endif
     LlcInvocation.push_back("--enable-no-infs-fp-math");
     LlcInvocation.push_back("--enable-no-nans-fp-math");
     LlcInvocation.push_back("--enable-no-signed-zeros-fp-math");
@@ -259,7 +351,13 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
 
 
 #ifdef __APPLE__
-  std::string os_version = get_macos_version();
+  static std::string os_version = get_macos_version();
+  static std::string sdk_path   = get_macos_sdk_path();
+  if (sdk_path.empty()) {
+    this->registerError("LLVMToHost: Could not determine macOS SDK path or version: "
+                        "ensure that Xcode command line tools are installed (run xcode-select --install).");
+    return false;
+  }
   llvm::SmallVector<llvm::StringRef, 16> LldInvocation{LLDPath,
                                                     "-dynamic",
                                                     "-dylib",
@@ -271,17 +369,25 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
 #endif                                              // TODO Figure out platform version programmatically
                                                     "-platform_version","macos", os_version, os_version,
                                                     "-mllvm", "-enable-linkonceodr-outlining",
+                                                    "-syslibroot", sdk_path,
                                                     "-o",
                                                     OutputFileName,
                                                     LlcOutputFileName,
+                                                    "-lSystem", // needed to prevent error 'missing LC_LOAD_DYLIB (must link with at least libSystem.dylib'
                                                     };
 #elif defined(_WIN32)
+  std::string runtime_lib = getHostCRuntimeImportLibraryPath();
+  if(runtime_lib.empty()) {
+    this->registerError("LLVMToHost: Could not locate host C runtime import library");
+    return false;
+  }
   std::string LldOutputFlag = "/out:"+OutputFileName.str();
   llvm::SmallVector<llvm::StringRef, 16> LldInvocation{LLDPath,
                                                     "/dll",
                                                     "/noimplib",
-                                                    "/defaultlib:libcmt",
-                                                    "/defaultlib:oldnames",
+                                                    "/noentry",
+                                                    "/nodefaultlib",
+                                                    runtime_lib,
                                                     LldOutputFlag,
                                                     LlcOutputFileName
                                                     };
@@ -293,6 +399,117 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
                                                     LlcOutputFileName,
                                                     };
 #endif
+
+  std::string sleefDir;
+  std::string amathDir;
+  std::string svmlDir;
+  std::string mvecDir;
+
+  switch (VectorMathLibary) {
+
+    case host_vector_math_library::none:
+      HIPSYCL_DEBUG_INFO << "LLVMToHost: ACPP_JITOPT_HOST_VECTOR_MATH_LIBRARY is set to none"
+                        << "\". Compiling kernel without vector math library" << "\n";
+      break;
+
+    case host_vector_math_library::sleef:
+#ifdef SLEEF_AVAILABLE
+      sleefDir = getLibSleefDir();
+      if (!sleefDir.empty()) {
+        LldInvocation.push_back("-L");
+        LldInvocation.push_back(sleefDir);
+        LldInvocation.push_back("--rpath");
+        LldInvocation.push_back(sleefDir);
+        LldInvocation.push_back("-lsleefgnuabi");
+        OptInvocation.push_back("-vector-library=sleefgnuabi");
+
+        HIPSYCL_DEBUG_INFO << "LLVMToHost: Using SLEEF found at " << sleefDir << "\n";
+      } else {
+        HIPSYCL_DEBUG_WARNING
+            << "LLVMToHost: Could not find libsleef. Kernel will be compiled without it.\n";
+      }
+#else
+      HIPSYCL_DEBUG_WARNING << "LLVMToHost: Requesting SLEEF but AdaptiveCpp was compiled without "
+                               "its support. Kernel will be compiled without it.\n";
+#endif
+      break;
+
+    case host_vector_math_library::armpl:
+#ifdef AMATH_AVAILABLE
+      amathDir = getLibAmathDir();
+      if (!amathDir.empty()) {
+        LldInvocation.push_back("-L");
+        LldInvocation.push_back(amathDir);
+        LldInvocation.push_back("--rpath");
+        LldInvocation.push_back(amathDir);
+        LldInvocation.push_back("-lamath");
+        OptInvocation.push_back("-vector-library=ArmPL");
+
+        HIPSYCL_DEBUG_INFO << "LLVMToHost: Using ARMPL found at " << amathDir << "\n";
+      } else {
+        HIPSYCL_DEBUG_WARNING
+            << "LLVMToHost: Could not find libamath. Kernel will be compiled without it.\n";
+      }
+#else
+      HIPSYCL_DEBUG_WARNING << "LLVMToHost: Requesting ARMPL but AdaptiveCpp was compiled without "
+                               "its support. Kernel will be compiled without it.\n";
+#endif
+      break;
+
+    case host_vector_math_library::svml:
+#ifdef SVML_AVAILABLE
+      svmlDir = getLibSvmlDir();
+      if (!svmlDir.empty()) {
+        LldInvocation.push_back("-L");
+        LldInvocation.push_back(svmlDir);
+        LldInvocation.push_back("--rpath");
+        LldInvocation.push_back(svmlDir);
+        LldInvocation.push_back("-lsvml");
+        LldInvocation.push_back("-lintlc");
+        OptInvocation.push_back("-vector-library=SVML");
+
+        HIPSYCL_DEBUG_INFO << "LLVMToHost: Using SVML found at " << svmlDir << "\n";
+      } else {
+        HIPSYCL_DEBUG_WARNING << "LLVMToHost: Could not find libsvml and libintlc library. Kernel "
+                                 "will be compiled without it.\n";
+      }
+#else
+      HIPSYCL_DEBUG_WARNING << "LLVMToHost: Requesting SVML but AdaptiveCpp was compiled without "
+                               "its support. Kernel will be compiled without it.\n";
+#endif
+    break;
+
+    case host_vector_math_library::libmvec:
+#ifdef LIBMVEC_AVAILABLE
+      mvecDir = getLibMvecDir();
+      if (!mvecDir.empty()) {
+        LldInvocation.push_back("-L");
+        LldInvocation.push_back(mvecDir);
+        LldInvocation.push_back("--rpath");
+        LldInvocation.push_back(mvecDir);
+        LldInvocation.push_back("-lmvec");
+#if LLVM_VERSION_MAJOR > 20
+        OptInvocation.push_back("-vector-library=LIBMVEC");
+#else
+        OptInvocation.push_back("-vector-library=LIBMVEC-X86");
+#endif
+
+        HIPSYCL_DEBUG_INFO << "LLVMToHost: Using LIBMVEC found at " << mvecDir << "\n";
+      } else {
+        HIPSYCL_DEBUG_WARNING
+            << "LLVMToHost: Could not find LIBMVEC. Kernel will be compiled without it.\n";
+      }
+#else
+      HIPSYCL_DEBUG_WARNING << "LLVMToHost: Requesting LIBMVEC but AdaptiveCpp was compiled "
+                               "without its support. Kernel will be compiled without it.\n";
+#endif
+      break;
+
+    default:
+      break;
+
+  }
+
   const llvm::StringRef AdditionalLlcFlags = ACPP_LLC_ADDITIONAL_FLAGS;
   const llvm::StringRef AdditionalOptFlags = ACPP_OPT_ADDITIONAL_FLAGS;
   AdditionalLlcFlags.split(LlcInvocation, ' ', -1, false);
@@ -322,7 +539,7 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
   }
 
   HIPSYCL_DEBUG_INFO << "LLVMToHost: Invoking " << getInvocationAsString(OptInvocation) << "\n";
-  int R = llvm::sys::ExecuteAndWait(OptPath, OptInvocation, NULLOPT, Redirects);
+  int R = executeAndWait(OptPath, OptInvocation, NULLOPT, Redirects);
 
   if (R != 0) {
     this->registerError("LLVMToHost: opt invocation failed with exit code " + std::to_string(R));
@@ -330,14 +547,15 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
   }
 
   HIPSYCL_DEBUG_INFO << "LLVMToHost: Invoking " << getInvocationAsString(LlcInvocation) << "\n";
-  R = llvm::sys::ExecuteAndWait(LLCPath, LlcInvocation, NULLOPT, Redirects);
+  R = executeAndWait(LLCPath, LlcInvocation, NULLOPT, Redirects);
 
   if (R != 0) {
     this->registerError("LLVMToHost: llc invocation failed with exit code " + std::to_string(R));
     return false;
   }
 
-  R = llvm::sys::ExecuteAndWait(LLDPath, LldInvocation, NULLOPT, Redirects);
+  HIPSYCL_DEBUG_INFO << "LLVMToHost: Invoking " << getInvocationAsString(LldInvocation) << "\n";
+  R = executeAndWait(LLDPath, LldInvocation, NULLOPT, Redirects);
 
   if (R != 0) {
     this->registerError("LLVMToHost: lld invocation failed with exit code " + std::to_string(R));
@@ -357,6 +575,10 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
 }
 
 bool LLVMToHostTranslator::applyBuildOption(const std::string &Option, const std::string &Value) {
+  if (Option == "host-vector-math-library") {
+    VectorMathLibary = static_cast<host_vector_math_library>(std::stoi(Value));
+    return true;
+  }
   return false;
 }
 

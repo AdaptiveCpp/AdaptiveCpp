@@ -35,6 +35,7 @@ template <> struct backend_interop<sycl::backend::hip> {
   using native_mem_type = void *;
   using native_device_type = int;
   using native_queue_type = ihipStream_t*;
+  struct native_allocation_type {};
 
   template <class Accessor_type>
   static native_mem_type get_native_mem(const Accessor_type &a) {
@@ -59,27 +60,6 @@ template <> struct backend_interop<sycl::backend::hip> {
     rt::inorder_queue* q = static_cast<rt::inorder_queue*>(launcher_params);
     return static_cast<native_queue_type>(q->get_native_type());
   }
-
-  static native_queue_type
-  get_native_queue(rt::device_id dev, rt::backend_executor *executor) {
-    rt::multi_queue_executor *mqe =
-        dynamic_cast<rt::multi_queue_executor *>(executor);
-
-    if (!mqe) {
-      rt::register_error(
-          __acpp_here(),
-          rt::error_info{"Invalid argument to get_native_queue()"});
-      return native_queue_type{};
-    }
-
-    rt::inorder_queue *q = nullptr;
-    mqe->for_each_queue(
-        dev, [&](rt::inorder_queue *current_queue) { q = current_queue; });
-    assert(q);
-
-    return static_cast<native_queue_type>(q->get_native_type());
-  }
-
 
   static sycl::device make_sycl_device(int device_id) {
     return sycl::device{
@@ -113,6 +93,7 @@ template <> struct backend_interop<sycl::backend::hip> {
   static constexpr bool can_extract_native_module = false;
   static constexpr bool can_extract_native_device_event = false;
   static constexpr bool can_extract_native_mem = true;
+  static constexpr bool can_extract_native_allocation = false;
 };
 
 }

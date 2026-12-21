@@ -20,6 +20,14 @@
 namespace hipsycl {
 namespace compiler {
 
+enum class host_vector_math_library {
+  none = 0,
+  sleef = 1,
+  svml = 2,
+  armpl = 3,
+  libmvec = 4
+};
+
 class LLVMToHostTranslator : public LLVMToBackendTranslator{
 public:
   LLVMToHostTranslator(const std::vector<std::string>& KernelNames);
@@ -29,6 +37,7 @@ public:
   virtual bool prepareBackendFlavor(llvm::Module& M) override {return true;}
   virtual bool toBackendFlavor(llvm::Module &M, PassHandler& PH) override;
   virtual bool translateToBackendFormat(llvm::Module &FlavoredModule, std::string &out) override;
+  virtual bool optimizeFlavoredIR(llvm::Module& M, PassHandler& PH) override;
 protected:
   virtual bool applyBuildOption(const std::string &Option, const std::string &Value) override;
   virtual bool isKernelAfterFlavoring(llvm::Function& F) override;
@@ -36,6 +45,7 @@ protected:
   virtual void migrateKernelProperties(llvm::Function* From, llvm::Function* To) override;
 private:
   std::vector<std::string> KernelNames;
+  host_vector_math_library VectorMathLibary = host_vector_math_library::DEFAULT_VEC_MATH_LIB;
 };
 
 }

@@ -79,6 +79,10 @@
 #define ACPP_EXT_RESTRICT_PTR
 #define ACPP_EXT_JIT_COMPILE_IF
 #define ACPP_EXT_TARGET_NUMA_NODE_PROPERTY
+#define ACPP_EXT_DEVICE_FREE_MEMORY
+#define ACPP_EXT_GET_NATIVE_ALLOCATION
+// ACPP_EXT_VK_INTEROP is defined by glue/vk/vk_interop.hpp if the Vulkan
+// headers are available
 
 // KHR extensions
 

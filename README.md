@@ -2,16 +2,16 @@
 
 # AdaptiveCpp (formerly known as hipSYCL / Open SYCL)
 
-**(Note: This project is currently in progress of changing its name to AdaptiveCpp due to external legal pressure. Documentation and code may still use the older name hipSYCL / Open SYCL)**
+**(Note: Documentation and code may in some places still use the older name hipSYCL / Open SYCL)**
 
 AdaptiveCpp is the independent, community-driven modern platform for C++-based heterogeneous programming models targeting CPUs and GPUs from all major vendors. AdaptiveCpp lets applications adapt themselves to all the hardware found in the system. This includes use cases where a single binary needs to be able to target all supported hardware, or utilize hardware from different vendors simultaneously.
 
 It currently supports the following programming models:
 1. **SYCL**: At its core is a highly competitive and flexible SYCL implementation that supports many compilation flows.
-2. **C++ standard parallelism**: Additionally, AdaptiveCpp features experimental support for offloading C++ algorithms from the parallel STL. See [here](doc/stdpar.md) for details on which algorithms can be offloaded. **AdaptiveCpp is currently the only solution capable of demonstrating C++ standard parallelism performance across NVIDIA, AMD and Intel GPUs, and in most cases outperforms vendor compilers.**
-3. **PCUDA (portable CUDA)**, a dialect of the CUDA/HIP programming model is currently in an experimental support state. See [here](doc/pcuda.md) for details. AdaptiveCpp PCUDA allows for CUDA or HIP code to be compiled to a single binary that can offload kernels to CPUs, NVIDIA GPUs, AMD GPUs and Intel GPUs.
+2. **C++ standard parallelism**: Additionally, AdaptiveCpp features support for offloading C++ algorithms from the parallel STL. See [here](doc/stdpar.md) for details on which algorithms can be offloaded. **AdaptiveCpp is currently the only solution capable of demonstrating C++ standard parallelism performance across NVIDIA, AMD and Intel GPUs, and in most cases outperforms vendor compilers.**
+3. **PCUDA (portable CUDA)**, a dialect of the CUDA/HIP programming model is available as well. See [here](doc/pcuda.md) for details and the supported APIs. AdaptiveCpp PCUDA allows for CUDA or HIP code to be compiled to a single binary that can offload kernels to CPUs, NVIDIA GPUs, AMD GPUs and Intel GPUs.
 
-AdaptiveCpp supports CPUs (including x86, arm and other LLVM-supported architectures) as well as GPUs from Intel, NVIDIA, and AMD. This includes the ability to generate a single binary that can offload to all supported devices.
+AdaptiveCpp supports CPUs (including x86, arm and other LLVM-supported architectures) as well as GPUs from Intel, NVIDIA, AMD, and Apple. This includes the ability to generate a single binary that can offload to all supported devices.
 
 AdaptiveCpp's compilation flows include
 1. A powerful, generic LLVM JIT compiler. This is AdaptiveCpp's default, most portable and usually most performant compilation flow. It is also the **world's only SYCL compiler that only needs to parse the source code a single time** across both host and device compilation.
@@ -62,6 +62,7 @@ If you are a student at Heidelberg University and wish to work on AdaptiveCpp, p
 AdaptiveCpp is a production platform for heterogeneous computing, but also a research project. As such, if you use AdaptiveCpp in your research, we kindly request that you cite one of the following publications, depending on your focus:
 
 * The generic single-pass compiler: *Aksel Alpay and Vincent Heuveline. 2023. One Pass to Bind Them: The First Single-Pass SYCL Compiler with Unified Code Representation Across Backends. In Proceedings of the 2023 International Workshop on OpenCL (IWOCL '23). Association for Computing Machinery, New York, NY, USA, Article 7, 1–12. https://doi.org/10.1145/3585341.3585351*
+* AdaptiveCpp portable CUDA: *Aksel Alpay and Vincent Heuveline. 2026. AdaptiveCpp Portable CUDA: A SYCL-Compatible CUDA Compiler for CPUs and GPUs from Multiple Vendors. In Proceedings of the International Workshop on OpenCL and SYCL (IWOCL '26). Association for Computing Machinery, New York, NY, USA, Article 1, 1–12. https://doi.org/10.1145/3811257.3811262*
 * JIT-time optimizations in the generic single-pass compiler: *Aksel Alpay and Vincent Heuveline. 2025. Adaptivity in AdaptiveCpp: Optimizing Performance by Leveraging Runtime Information During JIT-Compilation. In Proceedings of the 13th International Workshop on OpenCL and SYCL (IWOCL '25). Association for Computing Machinery, New York, NY, USA, Article 2, 1–12. https://doi.org/10.1145/3731125.3731127*
 * C++ standard parallelism offloading support (stdpar): *Aksel Alpay and Vincent Heuveline. 2024. AdaptiveCpp Stdpar: C++ Standard Parallelism Integrated Into a SYCL Compiler. In Proceedings of the 12th International Workshop on OpenCL and SYCL (IWOCL '24). Association for Computing Machinery, New York, NY, USA, Article 5, 1–12. https://doi.org/10.1145/3648115.3648117*
 * Our CPU compiler: *Joachim Meyer, Aksel Alpay, Sebastian Hack, Holger Fröning, and Vincent Heuveline. 2023. Implementation Techniques for SPMD Kernels on CPUs. In Proceedings of the 2023 International Workshop on OpenCL (IWOCL '23). Association for Computing Machinery, New York, NY, USA, Article 1, 1–12. https://doi.org/10.1145/3585341.3585342*

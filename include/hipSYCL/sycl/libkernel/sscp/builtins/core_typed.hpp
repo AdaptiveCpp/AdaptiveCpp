@@ -13,7 +13,6 @@
 
 #include "builtin_config.hpp"
 
-
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_x();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_y();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_id_z();
@@ -29,6 +28,34 @@ HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_local_size_z();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_num_groups_x();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_num_groups_y();
 HIPSYCL_SSCP_BUILTIN __acpp_uint64 __acpp_sscp_get_num_groups_z();
+
+template<class T>
+T __acpp_sscp_typed_get_global_id_x() {
+  T lsize = (T)__acpp_sscp_get_local_size_x();
+  T lid = (T)__acpp_sscp_get_local_id_x();
+  T gid = (T)__acpp_sscp_get_group_id_x();
+
+  return gid * lsize + lid;
+}
+
+template<class T>
+T __acpp_sscp_typed_get_global_id_y() {
+  T lsize = (T)__acpp_sscp_get_local_size_y();
+  T lid = (T)__acpp_sscp_get_local_id_y();
+  T gid = (T)__acpp_sscp_get_group_id_y();
+
+  return gid * lsize + lid;
+}
+
+
+template<class T>
+T __acpp_sscp_typed_get_global_id_z() {
+  T lsize = (T)__acpp_sscp_get_local_size_z();
+  T lid = (T)__acpp_sscp_get_local_id_z();
+  T gid = (T)__acpp_sscp_get_group_id_z();
+
+  return gid * lsize + lid;
+}
 
 template<int Dim, class T>
 T __acpp_sscp_typed_get_global_linear_id() {
@@ -47,7 +74,7 @@ T __acpp_sscp_typed_get_global_linear_id() {
     T lid_y = (T)__acpp_sscp_get_local_id_y();
     T ngroups_x = (T)__acpp_sscp_get_num_groups_x();
 
-    T id_x = gid_x * lsize_x + lid_x; 
+    T id_x = gid_x * lsize_x + lid_x;
     T id_y = gid_y * lsize_y + lid_y;
 
     T global_size_x = lsize_x * ngroups_x;
@@ -65,7 +92,7 @@ T __acpp_sscp_typed_get_global_linear_id() {
     T lid_z = (T)__acpp_sscp_get_local_id_z();
     T ngroups_x = (T)__acpp_sscp_get_num_groups_x();
     T ngroups_y = (T)__acpp_sscp_get_num_groups_y();
-    
+
     T id_x = gid_x * lsize_x + lid_x;
     T id_y = gid_y * lsize_y + lid_y;
     T id_z = gid_z * lsize_z + lid_z;
@@ -79,9 +106,20 @@ T __acpp_sscp_typed_get_global_linear_id() {
   }
 }
 
+// Itanium-mangled manually so it also works when the host uses the MSVC ABI.
+extern "C" __acpp_uint64 _Z35__spirv_BuiltInLocalInvocationIndexv();
+
+extern "C" bool __acpp_sscp_jit_reflect_knows_ocl_target_prefers_builtin_id_variables();
+extern "C" bool __acpp_sscp_jit_reflect_ocl_target_prefers_builtin_id_variables();
 
 template<int Dim, class T>
 T __acpp_sscp_typed_get_local_linear_id() {
+
+  // Some OpenCL platforms may benefit from exposed SPIR-V builtin (PoCL does).
+  if(__acpp_sscp_jit_reflect_knows_ocl_target_prefers_builtin_id_variables())
+    if(__acpp_sscp_jit_reflect_ocl_target_prefers_builtin_id_variables())
+      return _Z35__spirv_BuiltInLocalInvocationIndexv();
+
   if constexpr(Dim == 1) {
     return (T)__acpp_sscp_get_local_id_x();
   } else if constexpr(Dim == 2) {

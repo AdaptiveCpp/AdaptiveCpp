@@ -21,6 +21,7 @@
 namespace hipsycl::libkernel::sscp {
 
 namespace {
+
 template <typename OutType, typename BinaryOperation>
 OutType sg_reduce_impl(OutType x, BinaryOperation binary_op, __acpp_int32 active_threads) {
   const __acpp_uint32 lrange = __acpp_sscp_get_subgroup_max_size();
@@ -48,7 +49,6 @@ template <__acpp_sscp_algorithm_op binary_op, typename OutType> OutType sg_reduc
 template <__acpp_uint64 shmem_array_length, typename OutType, typename MemoryType,
           typename BinaryOperation>
 OutType wg_reduce(OutType x, BinaryOperation op, MemoryType *shrd_mem) {
-
   const __acpp_uint32 wg_lid = __acpp_sscp_typed_get_local_linear_id<3, int>();
   const __acpp_uint32 wg_size = __acpp_sscp_typed_get_local_size<3, int>();
   const __acpp_uint32 max_sg_size = __acpp_sscp_get_subgroup_max_size();
@@ -65,7 +65,7 @@ OutType wg_reduce(OutType x, BinaryOperation op, MemoryType *shrd_mem) {
     shrd_mem[subgroup_id] = local_reduce_result;
   }
   __acpp_sscp_work_group_barrier(__acpp_sscp_memory_scope::work_group,
-                                 __acpp_sscp_memory_order::relaxed);
+                                 __acpp_sscp_memory_order::acq_rel);
 
   for (int i = shmem_array_length; i < num_subgroups; i += shmem_array_length) {
     if (subgroup_id >= i && subgroup_id < i + shmem_array_length) {
@@ -73,7 +73,7 @@ OutType wg_reduce(OutType x, BinaryOperation op, MemoryType *shrd_mem) {
           op(local_reduce_result, shrd_mem[subgroup_id % shmem_array_length]);
     }
     __acpp_sscp_work_group_barrier(__acpp_sscp_memory_scope::work_group,
-                                   __acpp_sscp_memory_order::relaxed);
+                                   __acpp_sscp_memory_order::acq_rel);
   }
 
   // Now we are filled up shared memory with the results of all the subgroups
@@ -85,7 +85,7 @@ OutType wg_reduce(OutType x, BinaryOperation op, MemoryType *shrd_mem) {
       shrd_mem[wg_lid] = op(shrd_mem[wg_lid + i], shrd_mem[wg_lid]);
     }
     __acpp_sscp_work_group_barrier(__acpp_sscp_memory_scope::work_group,
-                                   __acpp_sscp_memory_order::relaxed);
+                                   __acpp_sscp_memory_order::acq_rel);
   }
 
   // Now we load the data into registers
@@ -96,11 +96,7 @@ OutType wg_reduce(OutType x, BinaryOperation op, MemoryType *shrd_mem) {
   }
 
   // Do a final broadcast
-  using internal_type = typename integer_type<OutType>::type;
-  static_assert(sizeof(internal_type) == sizeof(OutType));
-  local_reduce_result = __builtin_bit_cast(
-      OutType,
-      wg_broadcast(0, __builtin_bit_cast(internal_type, local_reduce_result), &shrd_mem[0]));
+  local_reduce_result = wg_broadcast(0, local_reduce_result, &shrd_mem[0]);
   return local_reduce_result;
 }
 

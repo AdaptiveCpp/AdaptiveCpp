@@ -203,6 +203,41 @@ if(WITH_SSCP_COMPILER)
     endif()
     set(LLVMSPIRV_RELATIVE_PATH ${LLVMSPIRV_RELATIVE_INSTALLDIR}/bin/${LLVMSPIRV_EXECUTABLE_NAME})
 
+    # llvm-spirv is executed by the runtime on the target, so in cross builds
+    # it must be built with the same toolchain as AdaptiveCpp itself.
+    set(LLVMSPIRV_CROSS_ARGS)
+    if(CMAKE_CROSSCOMPILING)
+      if(CMAKE_TOOLCHAIN_FILE)
+        get_filename_component(LLVMSPIRV_TOOLCHAIN_FILE "${CMAKE_TOOLCHAIN_FILE}"
+          ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+        list(APPEND LLVMSPIRV_CROSS_ARGS
+          "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${LLVMSPIRV_TOOLCHAIN_FILE}")
+      endif()
+      # Cross settings may also come from the command line instead of (or in
+      # addition to) a toolchain file.
+      foreach(var CMAKE_SYSTEM_NAME CMAKE_SYSTEM_PROCESSOR CMAKE_SYSROOT
+                  CMAKE_C_COMPILER_TARGET CMAKE_CXX_COMPILER_TARGET
+                  CMAKE_C_FLAGS
+                  CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS
+                  CMAKE_MODULE_LINKER_FLAGS
+                  CMAKE_AR CMAKE_RANLIB CMAKE_LINKER
+                  CMAKE_FIND_ROOT_PATH_MODE_PROGRAM
+                  CMAKE_FIND_ROOT_PATH_MODE_LIBRARY
+                  CMAKE_FIND_ROOT_PATH_MODE_INCLUDE
+                  CMAKE_FIND_ROOT_PATH_MODE_PACKAGE
+                  ANDROID_ABI ANDROID_PLATFORM ANDROID_STL)
+        if(DEFINED ${var} AND NOT "${${var}}" STREQUAL "" AND NOT "${${var}}" MATCHES "-NOTFOUND$")
+          list(APPEND LLVMSPIRV_CROSS_ARGS "-D${var}:STRING=${${var}}")
+        endif()
+      endforeach()
+      foreach(var CMAKE_FIND_ROOT_PATH CMAKE_CROSSCOMPILING_EMULATOR)
+        if(DEFINED ${var} AND NOT "${${var}}" STREQUAL "" AND NOT "${${var}}" MATCHES "-NOTFOUND$")
+          string(REPLACE ";" "|" _llvmspirv_list_val "${${var}}")
+          list(APPEND LLVMSPIRV_CROSS_ARGS "-D${var}:STRING=${_llvmspirv_list_val}")
+        endif()
+      endforeach()
+    endif()
+
     ExternalProject_Add(LLVMSpirvTranslator
       GIT_REPOSITORY https://github.com/AdaptiveCpp/SPIRV-LLVM-Translator
       GIT_TAG origin/${LLVMSPIRV_BRANCH}
@@ -210,10 +245,12 @@ if(WITH_SSCP_COMPILER)
       GIT_REMOTE_UPDATE_STRATEGY CHECKOUT
       BUILD_ALWAYS OFF
       BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/ext/llvm-spirv
+      LIST_SEPARATOR |
       CMAKE_ARGS
         -DCMAKE_C_COMPILER:PATH=${CMAKE_C_COMPILER}
         -DCMAKE_CXX_COMPILER:PATH=${CMAKE_CXX_COMPILER}
         -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
+        ${LLVMSPIRV_CROSS_ARGS}
       CMAKE_CACHE_ARGS
         -DLLVM_SPIRV_BUILD_EXTERNAL:BOOL=YES
         -DLLVM_DIR:PATH=${LLVM_DIR}

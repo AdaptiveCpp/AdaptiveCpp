@@ -304,8 +304,8 @@ result ze_queue::submit_kernel(kernel_operation& op, const dag_node_ptr& node) {
   return op.get_launcher().invoke(backend_id::level_zero, this, cap, node.get());
 }
 
-result ze_queue::submit_prefetch(prefetch_operation &, const dag_node_ptr& node) {
-  return make_success();
+result ze_queue::submit_prefetch(prefetch_operation &, const dag_node_ptr&) {
+  return submit_noop();
 }
 
 result ze_queue::submit_memset(memset_operation& op, const dag_node_ptr& node) {

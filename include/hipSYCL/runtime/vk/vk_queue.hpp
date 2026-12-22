@@ -122,7 +122,7 @@ private:
     // Keeps the query pools referenced by the command-buffer alive until
     // it has completed execution
     std::optional<vk_async_profiling> profiling;
-    // The producer stream may be destroyed before this submission retires.
+    // The producer queue may be destroyed before this submission retires.
     wait_list waits;
   };
   std::map<uint64_t, vk_executing_cmd_buf> _executing_cmd_bufs; // ordered map
@@ -137,6 +137,8 @@ private:
   // Members for command synchronization
   uint64_t _timeline_value = 0;
   std::shared_ptr<vk::raii::Semaphore> _semaphore;
+  // Events from other queues or imported timeline semaphores that the next
+  // submission must wait on.
   wait_list _wait_deps;
   worker_thread _host_worker;
   mutable std::mutex _mutex;

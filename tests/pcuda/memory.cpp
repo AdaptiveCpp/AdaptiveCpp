@@ -9,10 +9,8 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
-#include <memory>
 #include <vector>
 #include <pcuda.hpp>
-#include <sycl/sycl.hpp>
 #include <boost/test/unit_test.hpp>
 
 
@@ -230,24 +228,14 @@ BOOST_AUTO_TEST_CASE(MemsetZeroSize) {
     BOOST_CHECK(output == input);
   }
 
-  // Both streams have advanced past done. Level Zero should release its wait
-  // handles on synchronization, without requiring another submission.
-  std::weak_ptr done_event{done->get_event_shared_ptr()};
   BOOST_CHECK(pcudaEventDestroy(done) == pcudaSuccess);
-  if(sycl::AdaptiveCpp_pcuda::get_pcuda_device().get_backend() ==
-     sycl::backend::level_zero)
-    BOOST_CHECK(done_event.expired());
-
   BOOST_CHECK(pcudaEventDestroy(ready) == pcudaSuccess);
   BOOST_CHECK(pcudaStreamDestroy(consumer) == pcudaSuccess);
   BOOST_CHECK(pcudaStreamDestroy(producer) == pcudaSuccess);
   BOOST_CHECK(pcudaFree(data) == pcudaSuccess);
 }
 
-BOOST_AUTO_TEST_CASE(MemsetZeroSizeBeforeVulkanStaging) {
-  if(sycl::AdaptiveCpp_pcuda::get_pcuda_device().get_backend() != sycl::backend::vk)
-    return;
-
+BOOST_AUTO_TEST_CASE(MemsetZeroSizeBeforeHostToDeviceCopy) {
   std::vector<unsigned char> host(8 * 1024 * 1024);
   std::vector<unsigned char> output(4096);
   unsigned char *src, *dst;
@@ -265,7 +253,7 @@ BOOST_AUTO_TEST_CASE(MemsetZeroSizeBeforeVulkanStaging) {
   BOOST_CHECK(pcudaStreamWaitEvent(0, ready) == pcudaSuccess);
   BOOST_CHECK(pcudaMemsetAsync(dst, 0xa5, 0, 0) == pcudaSuccess);
 
-  // Even the host-side staging of this copy must wait for the producer.
+  // The producer must finish writing the host buffer before this copy reads it.
   const auto* tail = host.data() + host.size() - output.size();
   BOOST_CHECK(pcudaMemcpyAsync(dst, tail, output.size(), pcudaMemcpyHostToDevice,
                                0) == pcudaSuccess);

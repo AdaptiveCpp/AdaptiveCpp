@@ -636,6 +636,8 @@ result vk_queue::submit_noop() {
   // Advance the local timeline before any subsequent event or host staging
   // operation can observe it, even though there is no device work to record.
   if (!_wait_deps.empty()) {
+    // This no-op has no DAG node to profile. Don't reuse the previous
+    // submission's timestamp queries for the empty command buffer.
     _profiling.reset();
     submit_empty_command_buffer();
   }

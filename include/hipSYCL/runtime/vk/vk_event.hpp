@@ -41,6 +41,8 @@ public:
 
 private:
   device_id _device;
+  // Share the producer queue's timeline semaphore so a consumer can wait
+  // on this event even after the producer queue has been destroyed.
   std::shared_ptr<vk::raii::Semaphore> _semaphore;
   uint64_t _signal_val; // Timeline value of semaphore when submission complete
 };

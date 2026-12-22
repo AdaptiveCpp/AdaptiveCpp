@@ -700,6 +700,27 @@ BOOST_AUTO_TEST_CASE(prefetch_host) {
 
   sycl::free(shared_mem, q);
 }
+
+BOOST_AUTO_TEST_CASE(prefetch_host_dependency) {
+  const sycl::property_list props{sycl::property::queue::in_order{}};
+  sycl::queue producer{props};
+  if (!producer.get_device().has(sycl::aspect::usm_shared_allocations))
+    return;
+  sycl::queue consumer{producer.get_context(), producer.get_device(), props};
+
+  constexpr std::size_t size = 1024 * 1024;
+  auto *data = sycl::malloc_shared<unsigned char>(size, producer);
+  BOOST_REQUIRE(data != nullptr);
+  std::fill_n(data, size, 0);
+
+  // Ignoring the prefetch hint must not discard its dependencies.
+  auto ready = producer.memset(data, 0x5a, size);
+  consumer.prefetch_host(data, size, ready).wait_and_throw();
+  BOOST_CHECK(std::all_of(data, data + size,
+                          [](unsigned char value) { return value == 0x5a; }));
+
+  sycl::free(data, producer);
+}
 #endif
 #ifdef ACPP_EXT_BUFFER_USM_INTEROP
 BOOST_AUTO_TEST_CASE(buffer_introspection) {

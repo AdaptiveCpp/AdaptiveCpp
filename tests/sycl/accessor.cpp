@@ -72,6 +72,66 @@ BOOST_AUTO_TEST_CASE(local_accessors) {
   }
 }
 
+using local_accessor_types = boost::mp11::mp_list<char, short, int, float, long long>;
+
+// Accessors after the first start at an offset inside the local memory
+BOOST_AUTO_TEST_CASE_TEMPLATE(multiple_local_accessors, T, local_accessor_types) {
+  constexpr size_t size = 64;
+
+  sycl::queue queue;
+  std::vector<T> result(size);
+  {
+    sycl::buffer<T, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<int, 1> first{1, cgh};
+      sycl::local_accessor<T, 1> second{size, cgh};
+      sycl::local_accessor<T, 1> third{size, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const size_t lid = item.get_local_id(0);
+          if(lid == 0) first[0] = 1;
+          second[lid] = static_cast<T>(lid);
+          third[size - 1 - lid] = static_cast<T>(lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = static_cast<T>(second[size - 1 - lid] + third[lid] + first[0]);
+        });
+    });
+  }
+
+  for(size_t i = 0; i < size; ++i)
+    BOOST_TEST(result[i] == static_cast<T>(2 * (size - 1 - i) + 1));
+}
+
+BOOST_AUTO_TEST_CASE(local_accessor_of_arrays) {
+  constexpr size_t size = 64;
+
+  sycl::queue queue;
+  std::vector<float> result(size);
+  {
+    sycl::buffer<float, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<int, 1> first{1, cgh};
+      sycl::local_accessor<std::array<float, 4>, 1> second{size / 4, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const size_t lid = item.get_local_id(0);
+          const size_t other = size - 1 - lid;
+          if(lid == 0) first[0] = 1;
+          second[lid / 4][lid % 4] = static_cast<float>(lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = second[other / 4][other % 4] + first[0];
+        });
+    });
+  }
+
+  for(size_t i = 0; i < size; ++i)
+    BOOST_TEST(result[i] == static_cast<float>(size - i));
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 

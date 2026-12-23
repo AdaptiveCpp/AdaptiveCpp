@@ -31,6 +31,9 @@ namespace compiler {
 ///
 /// The fold is only applied when C is an exact multiple of sizeof(T), ensuring
 /// the result is representable as a typed index with no loss of precision.
+///
+/// GEP chains into local memory become a single index into the global array that
+/// holds it: clspv drops indices from them when types differ from the array's.
 class FoldChainedGEPsPass : public llvm::PassInfoMixin<FoldChainedGEPsPass> {
 public:
   llvm::PreservedAnalyses run(llvm::Function &F,

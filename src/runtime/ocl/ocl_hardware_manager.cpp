@@ -310,11 +310,11 @@ bool ocl_hardware_context::has(device_support_aspect aspect) const {
     break;
   case device_support_aspect::global_mem_cache_read_only:
     return info_query<CL_DEVICE_GLOBAL_MEM_CACHE_TYPE,
-                      cl_device_mem_cache_type>(_dev) != CL_READ_ONLY_CACHE;
+                      cl_device_mem_cache_type>(_dev) == CL_READ_ONLY_CACHE;
     break;
   case device_support_aspect::global_mem_cache_read_write:
     return info_query<CL_DEVICE_GLOBAL_MEM_CACHE_TYPE,
-                      cl_device_mem_cache_type>(_dev) != CL_READ_WRITE_CACHE;
+                      cl_device_mem_cache_type>(_dev) == CL_READ_WRITE_CACHE;
     break;
   case device_support_aspect::images:
     return false;
@@ -359,7 +359,7 @@ bool ocl_hardware_context::has(device_support_aspect aspect) const {
     return false;
     break;
   case device_support_aspect::fp64:
-    return true;
+    return info_query<CL_DEVICE_DOUBLE_FP_CONFIG, cl_device_fp_config>(_dev) != 0;
     break;
   case device_support_aspect::atomic64:
     return true;

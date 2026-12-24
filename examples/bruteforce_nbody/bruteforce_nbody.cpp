@@ -10,11 +10,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include <iostream>
+#include <iomanip>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <cstdlib>
 #include <chrono>
+#include <cmath>
 #include "bruteforce_nbody.hpp"
 #include "model.hpp"
 
@@ -98,15 +100,31 @@ int main()
                    velocities_cloud2.begin(),
                    velocities_cloud2.end());
 
-  sycl::queue q{sycl::default_selector_v, sycl::property::queue::in_order{}};
-  
+  auto async_err_handler = [](sycl::exception_list exceptions) {
+    for (std::exception_ptr const& e : exceptions) {
+      try {
+        std::rethrow_exception(e);
+      } catch (sycl::exception const& ex) {
+        std::cerr << "SYCL async exception: " << ex.what() << std::endl;
+      }
+    }
+    std::exit(1);
+  };
+
+#ifdef USE_CPU_SELECTOR
+  // sycl::queue q{sycl::default_selector_v, async_err_handler, sycl::property::queue::in_order{}};
+  sycl::queue q{sycl::cpu_selector_v, async_err_handler, sycl::property::queue::in_order{}};
+#else
+  sycl::queue q{sycl::gpu_selector_v, async_err_handler, sycl::property::queue::in_order{}};
+#endif
+
   particle_type* particles_buffer = sycl::malloc_device<particle_type>(particles.size(), q);
   vector_type* velocities_buffer = sycl::malloc_device<vector_type>(velocities.size(), q);
   vector_type* forces_buffer = sycl::malloc_device<vector_type>(particles.size(), q);
 
   q.copy(particles.data(), particles_buffer, particles.size());
   q.copy(velocities.data(), velocities_buffer, particles.size());
-  
+
   auto execution_range = sycl::nd_range<1>{
       sycl::range<1>{((num_particles + local_size - 1) / local_size) * local_size},
       sycl::range<1>{local_size}
@@ -119,6 +137,9 @@ int main()
 
   auto start_time = std::chrono::high_resolution_clock::now();
   double total_time = 0.0;
+  std::size_t last_measured_iter = 0;
+
+  const auto initial_particles = particles;
 
   for(std::size_t t = 0; t < num_timesteps; ++t)
   {
@@ -134,7 +155,7 @@ int main()
                       [=](sycl::nd_item<1> tid){
         const std::size_t global_id = tid.get_global_id().get(0);
         const std::size_t local_id = tid.get_local_id().get(0);
-        
+
         vector_type force{0.0f};
 
         const particle_type my_particle =
@@ -155,19 +176,37 @@ int main()
             const vector_type p_direction = p.swizzle<0,1,2>();
             // 3 flops
             const vector_type R = p_direction - my_particle.swizzle<0,1,2>();
-            
-            // 6 flops (ignoring rsqrt, where we cannot quantify - this
-            //   will be a major source of the reported number being off
-            //   from peak)
+
+#if defined(NBODY_MATH_MODE) && NBODY_MATH_MODE == 1
+            const arithmetic_type dist_sqr =
+                sycl::fma(R.x(), R.x(),
+                          sycl::fma(R.y(), R.y(),
+                                    sycl::fma(R.z(), R.z(), gravitational_softening)));
+            const arithmetic_type r_inv = sycl::rsqrt(dist_sqr);
+
+            if(global_id != offset + i) {
+              const arithmetic_type s = static_cast<arithmetic_type>(p.w()) * r_inv * r_inv * r_inv;
+              force = sycl::fma(vector_type{s}, R, force);
+            }
+#elif defined(NBODY_MATH_MODE) && NBODY_MATH_MODE == 2
+            const arithmetic_type dist_sqr =
+                sycl::mad(R.x(), R.x(),
+                          sycl::mad(R.y(), R.y(),
+                                    sycl::mad(R.z(), R.z(), gravitational_softening)));
+            const arithmetic_type r_inv = sycl::rsqrt(dist_sqr);
+
+            if(global_id != offset + i) {
+              const arithmetic_type s = static_cast<arithmetic_type>(p.w()) * r_inv * r_inv * r_inv;
+              force = sycl::mad(vector_type{s}, R, force);
+            }
+#else
             const arithmetic_type r_inv =
                 sycl::rsqrt(R.x()*R.x() + R.y()*R.y() + R.z()*R.z()
                                     + gravitational_softening);
 
-            // Actually we just calculate the acceleration, not the
-            // force. We only need the acceleration anyway.
             if(global_id != offset + i)
-              // 9 flops
               force += static_cast<arithmetic_type>(p.w()) * r_inv * r_inv * r_inv * R;
+#endif
           }
 
           sycl::group_barrier(tid.get_group());
@@ -236,7 +275,6 @@ int main()
         velocities_buffer[global_id] = v;
       }
     });
-  
 
     if(t % iterations_per_output == 0)
     {
@@ -245,21 +283,79 @@ int main()
       // to include the data transfer time in the measurement.
       q.wait();
       auto stop_time = std::chrono::high_resolution_clock::now();
-      total_time +=
+      const double interval_time =
           std::chrono::duration_cast<std::chrono::nanoseconds>(stop_time - start_time)
               .count() *
           1.e-9;
-      
+      total_time += interval_time;
+
+      const std::size_t total_iters = t + 1;
+      const std::size_t interval_iters = total_iters - last_measured_iter;
+      last_measured_iter = total_iters;
+
       const std::size_t flops_per_iter =
           18 * num_particles * num_particles + 12 * num_particles;
-      std::cout << "Overall average performance: "
-                << 1.e-9 * flops_per_iter * (t + 1) / total_time << " GFlops"
-                << std::endl;
+
+      const double current_gflops =
+          (interval_time > 0.0) ? (1.e-9 * flops_per_iter * interval_iters / interval_time) : 0.0;
+      const double overall_gflops =
+          (total_time > 0.0) ? (1.e-9 * flops_per_iter * total_iters / total_time) : 0.0;
 
       q.copy(particles_buffer, particles.data(), particles.size()).wait();
 
-      std::cout << "Writing output..."  << std::endl;
-      for(std::size_t i = 0; i < num_particles; ++i)
+      if (t == 0) {
+        std::vector<vector_type> forces_check(num_particles, vector_type{0.0f});
+        q.copy(forces_buffer, forces_check.data(), num_particles).wait();
+        bool has_nonzero_force = false;
+        for (std::size_t i = 0; i < num_particles; ++i) {
+          const float fx = forces_check[i].x();
+          const float fy = forces_check[i].y();
+          const float fz = forces_check[i].z();
+          if (!(fx > -1e12f && fx < 1e12f && fy > -1e12f && fy < 1e12f && fz > -1e12f && fz < 1e12f)) {
+            std::cerr << "Error: Out-of-bounds force values detected!" << std::endl;
+            std::exit(1);
+          }
+          if (fx != 0.0f || fy != 0.0f || fz != 0.0f) {
+            has_nonzero_force = true;
+          }
+        }
+        if (!has_nonzero_force) {
+          std::cerr << "Error: Force calculation kernel produced all zeros (silent backend failure)." << std::endl;
+          std::exit(1);
+        }
+      }
+
+      if (t == 0) {
+        bool moved = false;
+        for (std::size_t i = 0; i < num_particles; ++i) {
+          const float x = particles[i].x();
+          const float y = particles[i].y();
+          const float z = particles[i].z();
+          // if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+          // Boundedness check without triggering -Wnan-infinity-disabled under -ffast-math
+          if (!(x > -1e12f && x < 1e12f && y > -1e12f && y < 1e12f && z > -1e12f && z < 1e12f)) {
+            std::cerr << "Error: Non-finite particle coordinates detected!" << std::endl;
+            std::exit(1);
+          }
+          if (x != initial_particles[i].x() ||
+              y != initial_particles[i].y() ||
+              z != initial_particles[i].z()) {
+            moved = true;
+          }
+        }
+        if (!moved) {
+          std::cerr << "Error: Kernel execution produced no particle movement (silent backend failure)." << std::endl;
+          std::exit(1);
+        }
+      }
+
+      std::cout << std::fixed << std::setprecision(3)
+                << "Current (peak) performance: " << current_gflops << " GFlops | "
+                << "Overall average performance: " << overall_gflops << " GFlops"
+                << std::defaultfloat << std::endl;
+
+      std::cout << "Writing output..." << std::endl;
+      for (std::size_t i = 0; i < num_particles; ++i)
       {
         outputfile << particles[i].x() << " "
                    << particles[i].y() << " "

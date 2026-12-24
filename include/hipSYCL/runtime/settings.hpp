@@ -194,13 +194,12 @@ public:
     _default_selector_behavior =
         get_configuration_or_default<setting::default_selector_behavior>(
             default_selector_behavior::strict);
-    _hcf_dump_directory =
-        get_configuration_or_default<setting::hcf_dump_directory>(
-            std::string{});
+    common::settings::try_retrieve_path_setting(
+        setting_trait<setting::hcf_dump_directory>::str, _hcf_dump_directory);
     _persistent_runtime =
         get_configuration_or_default<setting::persistent_runtime>(false);
-    _sscp_failed_ir_dump_directory = get_configuration_or_default<
-        setting::sscp_failed_ir_dump_directory>(std::string{});
+    common::settings::try_retrieve_path_setting(
+        setting_trait<setting::sscp_failed_ir_dump_directory>::str, _sscp_failed_ir_dump_directory);
     _gc_trigger_batch_size =
         get_configuration_or_default<setting::gc_trigger_batch_size>(128);
     _ocl_no_shared_context =

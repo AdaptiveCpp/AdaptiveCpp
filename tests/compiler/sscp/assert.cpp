@@ -7,6 +7,9 @@
 // RUN: %acpp %s -o %t --acpp-targets=generic -g
 // RUN: %t | FileCheck %s
 
+// Crashes when run on MoltenVK
+// UNSUPPORTED: system-darwin && vk
+
 #include <iostream>
 #include <cassert>
 #include <sycl/sycl.hpp>

@@ -6,6 +6,9 @@
 // Fails on CI with AMD EPYC 7763 OpenCL driver
 // UNSUPPORTED: opencl || ocl
 
+// MoltenVK fails to compile the generated shader
+// UNSUPPORTED: system-darwin && vk
+
 #include "common.hpp"
 #include <iostream>
 

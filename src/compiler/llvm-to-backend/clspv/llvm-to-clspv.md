@@ -130,6 +130,20 @@ This pass re-folds such chains back into a single typed GEP:
 The fold is applied only when the byte offset is an exact multiple of
 `sizeof(T)`, which is always the case for the specific instcombine transform.
 
+The pass also rewrites GEP chains into local memory. Local accessors are slices
+of one global `i32` array, and [clspv drops](https://github.com/google/clspv/issues/1777)
+indices from such chains when the types differ from the array's, e.g. for `float`:
+
+```llvm
+%p = getelementptr float, ptr addrspace(3) getelementptr (i8, ptr addrspace(3) @array, i64 4), i64 %n
+```
+
+becomes a single index in elements of the array:
+
+```llvm
+%p = getelementptr i32, ptr addrspace(3) @array, i64 (1 + %n)
+```
+
 ### AddrSpaceCastRemovalPass
 
 Remove casting away the address space from arguments, as otherwise

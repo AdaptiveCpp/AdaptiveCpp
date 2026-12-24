@@ -82,7 +82,7 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
   if (ElemTy->isVoidTy() || !ElemTy->isSized())
     return nullptr;
 
-  llvm::TypeSize ElemTSz = DL.getTypeStoreSize(ElemTy);
+  llvm::TypeSize ElemTSz = DL.getTypeAllocSize(ElemTy);
   if (ElemTSz.isScalable() || ElemTSz.getFixedValue() == 0)
     return nullptr;
 
@@ -136,7 +136,8 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
 static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
                                              const llvm::DataLayout &DL) {
   constexpr unsigned LocalAddrSpace = 3;
-  if (GEP->getPointerAddressSpace() != LocalAddrSpace)
+  if (GEP->getPointerAddressSpace() != LocalAddrSpace ||
+      GEP->getType()->isVectorTy())
     return nullptr;
 
 #if LLVM_VERSION_MAJOR < 20
@@ -159,14 +160,22 @@ static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
   if (!ElemTy->isIntegerTy())
     return nullptr;
 
+  // GEP indices advance by the alloc size, e.g. 4 bytes for <3 x i8>
+  int64_t ElemBytes = DL.getTypeAllocSize(ElemTy).getFixedValue();
   // clspv needs the exact type for accesses smaller than the array's elements
-  for (auto *U : GEP->users())
-    if (llvm::getLoadStorePointerOperand(U) == GEP &&
-        DL.getTypeStoreSize(llvm::getLoadStoreType(U)) <
-            DL.getTypeStoreSize(ElemTy))
-      ElemTy = llvm::getLoadStoreType(U);
+  for (auto *U : GEP->users()) {
+    if (llvm::getLoadStorePointerOperand(U) != GEP)
+      continue;
+    llvm::Type *AccessTy = llvm::getLoadStoreType(U);
+    llvm::TypeSize AccessSize = DL.getTypeAllocSize(AccessTy);
+    if (AccessSize.isScalable() || AccessSize.isZero())
+      return nullptr;
+    if (static_cast<int64_t>(AccessSize.getFixedValue()) < ElemBytes) {
+      ElemTy = AccessTy;
+      ElemBytes = AccessSize.getFixedValue();
+    }
+  }
 
-  const int64_t ElemBytes = DL.getTypeStoreSize(ElemTy).getFixedValue();
   if (Offset.srem(ElemBytes) != 0)
     return nullptr;
   for (auto &[V, Scale] : Scales)

@@ -13,6 +13,7 @@
 #include "hipSYCL/sycl/libkernel/accessor.hpp"
 #include "hipSYCL/sycl/access.hpp"
 #include "sycl_test_suite.hpp"
+#include "group_functions/group_functions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -72,7 +73,8 @@ BOOST_AUTO_TEST_CASE(local_accessors) {
   }
 }
 
-using local_accessor_types = boost::mp11::mp_list<char, short, int, float, long long>;
+using local_accessor_types = boost::mp11::mp_list<char, short, int, float, long long,
+  sycl::char3, sycl::short2, sycl::float2, sycl::float4>;
 
 // Accessors after the first start at an offset inside the local memory
 BOOST_AUTO_TEST_CASE_TEMPLATE(multiple_local_accessors, T, local_accessor_types) {
@@ -92,16 +94,19 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(multiple_local_accessors, T, local_accessor_types)
         [=](sycl::nd_item<1> item) {
           const size_t lid = item.get_local_id(0);
           if(lid == 0) first[0] = 1;
-          second[lid] = static_cast<T>(lid);
-          third[size - 1 - lid] = static_cast<T>(lid);
+          second[lid] = detail::initialize_type<T>(lid);
+          third[size - 1 - lid] = detail::initialize_type<T>(lid);
           sycl::group_barrier(item.get_group());
-          out[lid] = static_cast<T>(second[size - 1 - lid] + third[lid] + first[0]);
+          out[lid] = static_cast<T>(second[size - 1 - lid] + third[lid] + static_cast<T>(first[0]));
         });
     });
   }
 
-  for(size_t i = 0; i < size; ++i)
-    BOOST_TEST(result[i] == static_cast<T>(2 * (size - 1 - i) + 1));
+  for(size_t i = 0; i < size; ++i) {
+    const T value = detail::initialize_type<T>(size - 1 - i);
+    const T expected = static_cast<T>(value + value + static_cast<T>(1));
+    BOOST_TEST(detail::compare_type(result[i], expected));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(local_accessor_of_arrays) {

@@ -9,6 +9,8 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include <chrono>
+#include <future>
 #include <vector>
 #include <pcuda.hpp>
 #include <boost/test/unit_test.hpp>
@@ -74,6 +76,44 @@ BOOST_AUTO_TEST_CASE(Synchronize) {
   BOOST_CHECK(pcudaFree(data) == pcudaSuccess);
 
   BOOST_CHECK(pcudaStreamDestroy(s1) == pcudaSuccess);
+}
+
+BOOST_AUTO_TEST_CASE(ConcurrentSubmitAndSynchronize) {
+  pcudaStream_t stream;
+  int *data;
+  BOOST_REQUIRE(pcudaStreamCreate(&stream) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaMalloc(&data, sizeof(int)) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaMemsetAsync(data, 0, sizeof(int), stream) == pcudaSuccess);
+
+  auto increment = [=]() {
+    return pcudaParallelFor(1, 1, 0, stream, [=]() { *data += 1; });
+  };
+  // Compile the kernel before racing submissions with stream synchronization.
+  BOOST_REQUIRE(increment() == pcudaSuccess);
+  BOOST_REQUIRE(pcudaStreamSynchronize(stream) == pcudaSuccess);
+
+  constexpr int iterations = 256;
+  auto submissions = std::async(std::launch::async, [=]() {
+    for (int i = 0; i < iterations; ++i) {
+      auto err = increment();
+      if (err != pcudaSuccess)
+        return err;
+    }
+    return pcudaSuccess;
+  });
+  do {
+    BOOST_CHECK(pcudaStreamSynchronize(stream) == pcudaSuccess);
+  } while (submissions.wait_for(std::chrono::seconds{0}) !=
+           std::future_status::ready);
+  BOOST_REQUIRE(submissions.get() == pcudaSuccess);
+  BOOST_REQUIRE(pcudaStreamSynchronize(stream) == pcudaSuccess);
+
+  int result = 0;
+  BOOST_REQUIRE(pcudaMemcpy(&result, data, sizeof(int), pcudaMemcpyDeviceToHost) ==
+                pcudaSuccess);
+  BOOST_CHECK(result == iterations + 1);
+  BOOST_CHECK(pcudaFree(data) == pcudaSuccess);
+  BOOST_CHECK(pcudaStreamDestroy(stream) == pcudaSuccess);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

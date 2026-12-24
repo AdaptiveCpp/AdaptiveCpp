@@ -224,8 +224,9 @@ public:
 
 private:
 
-  rt::dag_node_ptr _node;
+  // Destroy the node and its native events before the runtime tears down devices.
   rt::runtime_keep_alive_token _requires_runtime;
+  rt::dag_node_ptr _node;
   async_handler _handler;
 };
 

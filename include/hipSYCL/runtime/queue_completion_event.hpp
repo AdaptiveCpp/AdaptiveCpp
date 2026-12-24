@@ -58,21 +58,23 @@ public:
     _is_complete = true;
   }
 
-  virtual FineGrainedBackendEventT request_backend_event() override {
-    if(!_has_fine_grained_event){
-      // Avoid another thread from also entering this code path -
-      // setting _has_fined_grained_event to true and setting
-      // _fine_grained_event must happend atomically.
-      std::lock_guard<std::mutex> lock{_decay_to_fine_grained_evt_mutex};
-      if(!_has_fine_grained_event) {
-        // We need to first create an actual fine-grained event
-        // to be able to service the request, since this event
-        // is not tied to a backend event otherwise.
-        _fine_grained_event = _q->insert_event();
-        _has_fine_grained_event = true;
-      }
+  bool ensure_fine_grained_event() override {
+    if(_has_fine_grained_event)
+      return true;
+
+    std::lock_guard<std::mutex> lock{_decay_to_fine_grained_evt_mutex};
+    if(!_has_fine_grained_event) {
+      _fine_grained_event = _q->insert_event();
+      if(!_fine_grained_event)
+        return false;
+      _has_fine_grained_event = true;
     }
-    
+    return true;
+  }
+
+  virtual FineGrainedBackendEventT request_backend_event() override {
+    if(!ensure_fine_grained_event())
+      return {};
     return static_cast<inorder_queue_event<FineGrainedBackendEventT> *>(
                _fine_grained_event.get())
         ->request_backend_event();

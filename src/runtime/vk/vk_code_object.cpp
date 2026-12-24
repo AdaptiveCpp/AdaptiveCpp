@@ -579,12 +579,14 @@ static spv_result_t parse_reflection(void *user_data,
   return SPV_SUCCESS;
 }
 
-static void verify_spv_capabilities(const uint16_t phys_dev_features,
-                                    const std::vector<spv::Capability> &caps) {
-  auto check_support = [phys_dev_features](int16_t bit,
-                                           const char *err_string) {
-    if ((phys_dev_features & bit) == 0) {
-      print_error(__acpp_here(), error_info{err_string});
+static result
+verify_spv_capabilities(const uint32_t phys_dev_features,
+                        const std::vector<spv::Capability> &caps) {
+  result res = make_success();
+  auto check_support = [phys_dev_features, &res](uint32_t bits,
+                                                 const char *err_string) {
+    if ((phys_dev_features & bits) == 0 && res.is_success()) {
+      res = make_error(__acpp_here(), error_info{err_string});
     }
   };
 
@@ -657,14 +659,43 @@ static void verify_spv_capabilities(const uint16_t phys_dev_features,
       check_support(vk_device_features::shaderFloat64,
                     "SPIR-V Capability Float64 not supported by device");
       break;
+    // clspv declares a single capability regardless of the storage class
+    // accessed, so require support for at least one of them.
+    case spv::CapabilityAtomicFloat32AddEXT:
+      check_support(vk_device_features::shaderBufferFloat32AtomicAdd |
+                        vk_device_features::shaderSharedFloat32AtomicAdd,
+                    "SPIR-V Capability AtomicFloat32AddEXT not supported "
+                    "by device");
+      break;
+    case spv::CapabilityAtomicFloat64AddEXT:
+      check_support(vk_device_features::shaderBufferFloat64AtomicAdd |
+                        vk_device_features::shaderSharedFloat64AtomicAdd,
+                    "SPIR-V Capability AtomicFloat64AddEXT not supported "
+                    "by device");
+      break;
+    case spv::CapabilityAtomicFloat32MinMaxEXT:
+      check_support(vk_device_features::shaderBufferFloat32AtomicMinMax |
+                        vk_device_features::shaderSharedFloat32AtomicMinMax,
+                    "SPIR-V Capability AtomicFloat32MinMaxEXT not supported "
+                    "by device");
+      break;
+    case spv::CapabilityAtomicFloat64MinMaxEXT:
+      check_support(vk_device_features::shaderBufferFloat64AtomicMinMax |
+                        vk_device_features::shaderSharedFloat64AtomicMinMax,
+                    "SPIR-V Capability AtomicFloat64MinMaxEXT not supported "
+                    "by device");
+      break;
 
     default: {
       std::string err_str{"vk_executable_object: unexpected SPIRV capability "};
       err_str.append(std::to_string(cap));
-      print_error(__acpp_here(), error_info{err_str});
+      if (res.is_success()) {
+        res = make_error(__acpp_here(), error_info{err_str});
+      }
     }
     }
   }
+  return res;
 }
 
 vk_executable_object::vk_executable_object(vk_hardware_context *hw_ctx,
@@ -675,13 +706,9 @@ vk_executable_object::vk_executable_object(vk_hardware_context *hw_ctx,
       _shader_module(nullptr) {
   // SPIR-V version 1.3 is supported from Vulkan 1.1
   _spv_ctx = spvContextCreate(SPV_ENV_VULKAN_1_3);
-  if (_spv_ctx == nullptr)
+  if (_spv_ctx == nullptr) {
     print_error(__acpp_here(), error_info{"failed to create spirv context"});
-
-  vk::ShaderModuleCreateInfo create_info(
-      {}, code_image.size() * sizeof(char),
-      reinterpret_cast<const uint32_t *>(code_image.c_str()));
-  _shader_module = _hw_ctx->get_device().createShaderModule(create_info);
+  }
 
   // Parse reflection data in 2 passes:
   //
@@ -711,7 +738,18 @@ vk_executable_object::vk_executable_object(vk_hardware_context *hw_ctx,
     print_error(__acpp_here(), error_info{"failed to parse spirv"});
   }
 
-  verify_spv_capabilities(_hw_ctx->get_phys_dev_features(), pass2._caps);
+  // Do not create the shader module for SPIR-V the device can't support.
+  rt::result caps_result =
+      verify_spv_capabilities(_hw_ctx->get_phys_dev_features(), pass2._caps);
+  if (!caps_result.is_success()) {
+    _build_status = caps_result;
+    return;
+  }
+
+  vk::ShaderModuleCreateInfo create_info(
+      {}, code_image.size() * sizeof(char),
+      reinterpret_cast<const uint32_t *>(code_image.c_str()));
+  _shader_module = _hw_ctx->get_device().createShaderModule(create_info);
 
   for (auto &kern : _kernel_handles) {
     kern.second.create_descriptor_pool();

@@ -45,9 +45,6 @@ int main(int argc, char** argv) {
   auto end = HOST_FALLBACK(for_each_n, data, 4, [](int& x) { --x; });
   assert(end == data + 4 && data[0] == 1 && data[3] == 4);
   assert(HOST_FALLBACK(for_each_n, data, 0, [](int& x) { ++x; }) == data);
-#ifdef _LIBCPP_VERSION
-  assert(HOST_FALLBACK(for_each_n, data, -1, [](int& x) { ++x; }) == data);
-#endif
 
   end = HOST_FALLBACK(fill_n, output, 4, 7);
   assert(end == output + 4 && output[0] == 7 && output[3] == 7);

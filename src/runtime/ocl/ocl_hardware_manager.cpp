@@ -51,6 +51,58 @@ ResultT info_query(const cl::Device& dev) {
   return r;
 }
 
+// OpenCL definitions from cl.h
+#define CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES 0x1063
+#define CL_DEVICE_ATOMIC_FENCE_CAPABILITIES 0x1064
+#define CL_DEVICE_ATOMIC_ORDER_ACQ_REL (1 << 1)
+#define CL_DEVICE_ATOMIC_ORDER_SEQ_CST (1 << 2)
+#define CL_DEVICE_ATOMIC_SCOPE_DEVICE (1 << 5)
+#define CL_DEVICE_ATOMIC_SCOPE_ALL_DEVICES (1 << 6)
+
+cl_bitfield get_atomic_capabilities(const cl::Device &dev,
+                                    cl_device_info param) {
+  cl_bitfield caps = 0;
+  if (dev.getInfo(param, &caps) != CL_SUCCESS)
+    return 0;
+  return caps;
+}
+
+std::vector<std::size_t> atomic_orders_from_capabilities(cl_bitfield caps) {
+  std::vector<std::size_t> result{
+      static_cast<std::size_t>(sycl::memory_order::relaxed)};
+  auto add = [&](sycl::memory_order o) {
+    result.push_back(static_cast<std::size_t>(o));
+  };
+  if (caps &
+      (CL_DEVICE_ATOMIC_ORDER_ACQ_REL | CL_DEVICE_ATOMIC_ORDER_SEQ_CST)) {
+    add(sycl::memory_order::acquire);
+    add(sycl::memory_order::release);
+    add(sycl::memory_order::acq_rel);
+  }
+  if (caps & CL_DEVICE_ATOMIC_ORDER_SEQ_CST)
+    add(sycl::memory_order::seq_cst);
+  return result;
+}
+
+std::vector<std::size_t> atomic_scopes_from_capabilities(cl_bitfield caps,
+                                                         bool is_fence) {
+  std::vector<std::size_t> result;
+  auto add = [&](sycl::memory_scope s) {
+    result.push_back(static_cast<std::size_t>(s));
+  };
+  if (is_fence)
+    add(sycl::memory_scope::work_item);
+  // required per SYCL spec
+  add(sycl::memory_scope::sub_group);
+  add(sycl::memory_scope::work_group);
+  if (caps &
+      (CL_DEVICE_ATOMIC_SCOPE_DEVICE | CL_DEVICE_ATOMIC_SCOPE_ALL_DEVICES))
+    add(sycl::memory_scope::device);
+  if (caps & CL_DEVICE_ATOMIC_SCOPE_ALL_DEVICES)
+    add(sycl::memory_scope::system);
+  return result;
+}
+
 template<int Query, class ResultT>
 ResultT platform_info_query(const cl::Device& dev) {
   cl_platform_id platform = info_query<CL_DEVICE_PLATFORM, cl_platform_id>(dev);
@@ -223,6 +275,11 @@ ocl_hardware_context::ocl_hardware_context(const cl::Device &dev,
   uid_hash(vendor.data(), vendor.size());
   uid_hash(name.data(), name.size());
   _device_uid = uid_hash.get_current_hash();
+
+  _atomic_memory_capabilities =
+      get_atomic_capabilities(dev, CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES);
+  _atomic_fence_capabilities =
+      get_atomic_capabilities(dev, CL_DEVICE_ATOMIC_FENCE_CAPABILITIES);
 }
 
 bool ocl_hardware_context::is_cpu() const {
@@ -597,6 +654,20 @@ std::size_t ocl_hardware_context::get_property(device_uint_property prop) const 
 std::vector<std::size_t>
 ocl_hardware_context::get_property(device_uint_list_property prop) const {
   switch (prop) {
+  case device_uint_list_property::atomic_memory_order_capabilities:
+    return atomic_orders_from_capabilities(_atomic_memory_capabilities);
+    break;
+  case device_uint_list_property::atomic_memory_scope_capabilities:
+    return atomic_scopes_from_capabilities(_atomic_memory_capabilities, false);
+    break;
+  case device_uint_list_property::atomic_fence_order_capabilities:
+    // SYCL requires acquire/release/acq_rel for fences
+    return atomic_orders_from_capabilities(_atomic_fence_capabilities |
+                                           CL_DEVICE_ATOMIC_ORDER_ACQ_REL);
+    break;
+  case device_uint_list_property::atomic_fence_scope_capabilities:
+    return atomic_scopes_from_capabilities(_atomic_fence_capabilities, true);
+    break;
   case device_uint_list_property::sub_group_sizes:
     // TODO - there does not seem to be a direct query for this.
     // So we return all power of two values between 1 and

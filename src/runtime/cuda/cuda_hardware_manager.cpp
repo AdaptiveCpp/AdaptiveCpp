@@ -475,6 +475,37 @@ cuda_hardware_context::get_property(device_uint_list_property prop) const {
     return std::vector<std::size_t>{
         static_cast<std::size_t>(_properties->warpSize)};
     break;
+  case device_uint_list_property::atomic_memory_order_capabilities:
+    // below sm_70 only relaxed is supported
+    if (get_compute_capability() >= 70)
+      return make_capability_list(
+          {sycl::memory_order::relaxed, sycl::memory_order::acquire,
+           sycl::memory_order::release, sycl::memory_order::acq_rel,
+           sycl::memory_order::seq_cst});
+    return make_capability_list({sycl::memory_order::relaxed});
+    break;
+  case device_uint_list_property::atomic_fence_order_capabilities:
+    return make_capability_list(
+        {sycl::memory_order::relaxed, sycl::memory_order::acquire,
+         sycl::memory_order::release, sycl::memory_order::acq_rel,
+         sycl::memory_order::seq_cst});
+    break;
+  case device_uint_list_property::atomic_memory_scope_capabilities:
+    // below sm_60 system-scope atomics aren't supported
+    if (get_compute_capability() >= 60)
+      return make_capability_list(
+          {sycl::memory_scope::sub_group, sycl::memory_scope::work_group,
+           sycl::memory_scope::device, sycl::memory_scope::system});
+    return make_capability_list({sycl::memory_scope::sub_group,
+                                 sycl::memory_scope::work_group,
+                                 sycl::memory_scope::device});
+    break;
+  case device_uint_list_property::atomic_fence_scope_capabilities:
+    return make_capability_list(
+        {sycl::memory_scope::work_item, sycl::memory_scope::sub_group,
+         sycl::memory_scope::work_group, sycl::memory_scope::device,
+         sycl::memory_scope::system});
+    break;
   }
   assert(false && "Invalid device property");
   std::terminate();

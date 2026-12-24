@@ -504,6 +504,23 @@ metal_hardware_context::get_property(device_uint_list_property prop) const {
   switch(prop) {
   case P::sub_group_sizes:
     return {32};
+  case P::atomic_memory_order_capabilities:
+    return make_capability_list({sycl::memory_order::relaxed});
+  case P::atomic_memory_scope_capabilities:
+    return make_capability_list({sycl::memory_scope::sub_group,
+                                 sycl::memory_scope::work_group,
+                                 sycl::memory_scope::device});
+  case P::atomic_fence_order_capabilities:
+    return make_capability_list(
+        {sycl::memory_order::relaxed, sycl::memory_order::acquire,
+         sycl::memory_order::release, sycl::memory_order::acq_rel,
+         sycl::memory_order::seq_cst});
+  case P::atomic_fence_scope_capabilities:
+    // Metal requires a memory to be declared coherent(device), and therefore
+    // we report only scopes up to work_group.
+    return make_capability_list({sycl::memory_scope::work_item,
+                                 sycl::memory_scope::sub_group,
+                                 sycl::memory_scope::work_group});
   }
 
   return {};

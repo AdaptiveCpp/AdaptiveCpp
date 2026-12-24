@@ -90,6 +90,8 @@ private:
   bool _has_native_fp32_atomics;
   bool _has_native_fp64_atomics;
   uint64_t _device_uid;
+  cl_bitfield _atomic_memory_capabilities = 0;
+  cl_bitfield _atomic_fence_capabilities = 0;
 };
 
 class ocl_hardware_manager : public backend_hardware_manager

@@ -8,6 +8,7 @@
  * See file LICENSE in the project root for full license details.
  */
 // SPDX-License-Identifier: BSD-2-Clause
+#include <algorithm>
 #include <iostream>
 
 #include "sycl_test_suite.hpp"
@@ -24,8 +25,41 @@ BOOST_AUTO_TEST_CASE(device_queries) {
   std::cout << "Default-selected queue runs on device: " << device << std::endl;
 
   BOOST_CHECK_NO_THROW(d.get_info<sycl::info::device::AdaptiveCpp_priority_range>());
-  
+
   // TODO Add tests for more queries
+}
+
+BOOST_AUTO_TEST_CASE(atomic_capability_queries) {
+  sycl::queue q;
+  sycl::device d = q.get_device();
+
+  auto contains = [](const auto &values, auto x) {
+    return std::find(values.begin(), values.end(), x) != values.end();
+  };
+
+  auto memory_orders =
+      d.get_info<sycl::info::device::atomic_memory_order_capabilities>();
+  BOOST_CHECK(contains(memory_orders, sycl::memory_order::relaxed));
+
+  auto fence_orders =
+      d.get_info<sycl::info::device::atomic_fence_order_capabilities>();
+  BOOST_CHECK(contains(fence_orders, sycl::memory_order::relaxed));
+  BOOST_CHECK(contains(fence_orders, sycl::memory_order::acquire));
+  BOOST_CHECK(contains(fence_orders, sycl::memory_order::release));
+  BOOST_CHECK(contains(fence_orders, sycl::memory_order::acq_rel));
+
+  auto memory_scopes =
+      d.get_info<sycl::info::device::atomic_memory_scope_capabilities>();
+  BOOST_CHECK(contains(memory_scopes, sycl::memory_scope::sub_group));
+  BOOST_CHECK(contains(memory_scopes, sycl::memory_scope::work_group));
+  // per spec work_item scope is not included
+  BOOST_CHECK(!contains(memory_scopes, sycl::memory_scope::work_item));
+
+  auto fence_scopes =
+      d.get_info<sycl::info::device::atomic_fence_scope_capabilities>();
+  BOOST_CHECK(contains(fence_scopes, sycl::memory_scope::sub_group));
+  BOOST_CHECK(contains(fence_scopes, sycl::memory_scope::work_group));
+  BOOST_CHECK(contains(fence_scopes, sycl::memory_scope::work_item));
 }
 BOOST_AUTO_TEST_CASE(kernel_specific_queries) {
   

@@ -62,6 +62,7 @@ public:
   result submit_kernel(kernel_operation &, const dag_node_ptr &) override;
   result submit_prefetch(prefetch_operation &, const dag_node_ptr &) override;
   result submit_memset(memset_operation &, const dag_node_ptr &) override;
+  result submit_noop() override;
 
   result submit_queue_wait_for(const dag_node_ptr &evt) override;
   result submit_external_wait_for(const dag_node_ptr &node) override;
@@ -70,11 +71,7 @@ public:
 
   device_id get_device() const override;
   void *get_native_type() const override;
-  vk_hardware_context *get_dev_ctx() { return _dev_ctx; }
-  uint64_t get_semaphore_counter_value() const {
-    return _semaphore.getCounterValue();
-  }
-  vk::Semaphore get_semaphore() { return _semaphore; }
+  vk::Semaphore get_semaphore() const { return **_semaphore; }
 
   result query_status(inorder_queue_status &status) override;
 
@@ -93,6 +90,7 @@ private:
   void retire_finished_cmd_bufs();
 
   void submit_command_buffer(vk::CommandBuffer &cmd_buf);
+  void submit_empty_command_buffer();
 
   vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
                                            std::size_t size);
@@ -118,11 +116,14 @@ private:
   std::unique_ptr<vk::raii::CommandPool> _cmd_pool;
   vk::raii::CommandBuffers _cmd_bufs; // Owns the RAII lifetime
   std::vector<vk::CommandBuffer> _available_cmd_bufs;
+  using wait_list = std::vector<std::shared_ptr<vk_native_event_provider>>;
   struct vk_executing_cmd_buf {
     vk::CommandBuffer cmd_buf;
     // Keeps the query pools referenced by the command-buffer alive until
     // it has completed execution
     std::optional<vk_async_profiling> profiling;
+    // The producer queue may be destroyed before this submission retires.
+    wait_list waits;
   };
   std::map<uint64_t, vk_executing_cmd_buf> _executing_cmd_bufs; // ordered map
 
@@ -135,10 +136,10 @@ private:
 
   // Members for command synchronization
   uint64_t _timeline_value = 0;
-  vk::raii::Semaphore _semaphore;
-  // Timeline values of other queues, or of semaphores imported from the
-  // application, that the next submission has to wait on
-  std::vector<sycl::ext::acpp::vk_event_native_handle> _wait_deps;
+  std::shared_ptr<vk::raii::Semaphore> _semaphore;
+  // Events from other queues or imported timeline semaphores that the next
+  // submission must wait on.
+  wait_list _wait_deps;
   worker_thread _host_worker;
   mutable std::mutex _mutex;
 

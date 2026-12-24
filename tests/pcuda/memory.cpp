@@ -187,4 +187,84 @@ BOOST_AUTO_TEST_CASE(Memset) {
   BOOST_CHECK(pcudaFree(data) == pcudaSuccess);
 }
 
+BOOST_AUTO_TEST_CASE(MemsetZeroSize) {
+  constexpr std::size_t size = 1024 * 1024;
+  std::vector<unsigned char> output(size);
+  unsigned char* data;
+  pcudaStream_t producer, consumer;
+  pcudaEvent_t ready, done;
+  BOOST_REQUIRE(pcudaMalloc(&data, size) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaStreamCreate(&producer) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaStreamCreate(&consumer) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaEventCreate(&ready) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaEventCreate(&done) == pcudaSuccess);
+
+  for(bool async : {false, true}) {
+    const std::vector<unsigned char> input(size, async ? 17 : 42);
+    BOOST_CHECK(pcudaMemcpyAsync(data, input.data(), input.size(),
+                                 pcudaMemcpyHostToDevice, producer) ==
+                pcudaSuccess);
+    BOOST_CHECK(pcudaEventRecord(ready, producer) == pcudaSuccess);
+    BOOST_CHECK(pcudaStreamWaitEvent(0, ready) == pcudaSuccess);
+
+    // Both stream synchronization and event recording must honor the wait
+    // even when the memset itself submits no work.
+    if(async) {
+      BOOST_CHECK(pcudaMemsetAsync(data + 1, 0x5a, 0, 0) == pcudaSuccess);
+      BOOST_CHECK(pcudaMemsetAsync(data, 0xa5, 0, 0) == pcudaSuccess);
+      BOOST_CHECK(pcudaEventRecord(done, 0) == pcudaSuccess);
+      BOOST_CHECK(pcudaStreamWaitEvent(consumer, done) == pcudaSuccess);
+      BOOST_CHECK(pcudaMemsetAsync(data, 0xa5, 0, consumer) == pcudaSuccess);
+      BOOST_CHECK(pcudaStreamSynchronize(consumer) == pcudaSuccess);
+      BOOST_CHECK(pcudaEventQuery(done) == pcudaSuccess);
+    } else {
+      BOOST_CHECK(pcudaMemset(data, 0xa5, 0) == pcudaSuccess);
+    }
+    BOOST_TEST_INFO("async=" << async);
+    BOOST_CHECK(pcudaEventQuery(ready) == pcudaSuccess);
+
+    BOOST_CHECK(pcudaMemcpy(output.data(), data, output.size(),
+                            pcudaMemcpyDeviceToHost) == pcudaSuccess);
+    BOOST_CHECK(output == input);
+  }
+
+  BOOST_CHECK(pcudaEventDestroy(done) == pcudaSuccess);
+  BOOST_CHECK(pcudaEventDestroy(ready) == pcudaSuccess);
+  BOOST_CHECK(pcudaStreamDestroy(consumer) == pcudaSuccess);
+  BOOST_CHECK(pcudaStreamDestroy(producer) == pcudaSuccess);
+  BOOST_CHECK(pcudaFree(data) == pcudaSuccess);
+}
+
+BOOST_AUTO_TEST_CASE(MemsetZeroSizeBeforeHostToDeviceCopy) {
+  std::vector<unsigned char> host(8 * 1024 * 1024);
+  std::vector<unsigned char> output(4096);
+  unsigned char *src, *dst;
+  pcudaStream_t producer;
+  pcudaEvent_t ready;
+  BOOST_REQUIRE(pcudaMalloc(&src, host.size()) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaMalloc(&dst, output.size()) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaStreamCreate(&producer) == pcudaSuccess);
+  BOOST_REQUIRE(pcudaEventCreate(&ready) == pcudaSuccess);
+
+  BOOST_CHECK(pcudaMemsetAsync(src, 0x5a, host.size(), producer) == pcudaSuccess);
+  BOOST_CHECK(pcudaMemcpyAsync(host.data(), src, host.size(),
+                               pcudaMemcpyDeviceToHost, producer) == pcudaSuccess);
+  BOOST_CHECK(pcudaEventRecord(ready, producer) == pcudaSuccess);
+  BOOST_CHECK(pcudaStreamWaitEvent(0, ready) == pcudaSuccess);
+  BOOST_CHECK(pcudaMemsetAsync(dst, 0xa5, 0, 0) == pcudaSuccess);
+
+  // The producer must finish writing the host buffer before this copy reads it.
+  const auto* tail = host.data() + host.size() - output.size();
+  BOOST_CHECK(pcudaMemcpyAsync(dst, tail, output.size(), pcudaMemcpyHostToDevice,
+                               0) == pcudaSuccess);
+  BOOST_CHECK(pcudaEventDestroy(ready) == pcudaSuccess);
+  BOOST_CHECK(pcudaStreamDestroy(producer) == pcudaSuccess);
+  BOOST_CHECK(pcudaMemcpy(output.data(), dst, output.size(),
+                          pcudaMemcpyDeviceToHost) == pcudaSuccess);
+  BOOST_CHECK(output == std::vector<unsigned char>(output.size(), 0x5a));
+
+  BOOST_CHECK(pcudaFree(dst) == pcudaSuccess);
+  BOOST_CHECK(pcudaFree(src) == pcudaSuccess);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

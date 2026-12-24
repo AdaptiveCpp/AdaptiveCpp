@@ -29,7 +29,6 @@
 #include "hipSYCL/runtime/ze/ze_hardware_manager.hpp"
 #include "hipSYCL/runtime/ze/ze_event.hpp"
 #include "hipSYCL/runtime/util.hpp"
-#include "hipSYCL/runtime/queue_completion_event.hpp"
 #include "hipSYCL/common/spin_lock.hpp"
 
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
@@ -177,7 +176,7 @@ ze_queue::ze_queue(ze_hardware_manager *hw_manager, std::size_t device_index)
 }
 
 ze_queue::~ze_queue() {
-
+  wait();
   ze_result_t err = zeCommandListDestroy(_command_list);
   if(err != ZE_RESULT_SUCCESS) {
     register_error(
@@ -219,8 +218,8 @@ std::shared_ptr<dag_node_event> ze_queue::create_event() {
 }
 
 std::shared_ptr<dag_node_event> ze_queue::create_queue_completion_event() {
-  return std::make_shared<queue_completion_event<ze_event_handle_t, ze_node_event>>(
-      this);
+  // Every submission already has a native event suitable for a device wait.
+  return insert_event();
 }
 
 
@@ -305,8 +304,8 @@ result ze_queue::submit_kernel(kernel_operation& op, const dag_node_ptr& node) {
   return op.get_launcher().invoke(backend_id::level_zero, this, cap, node.get());
 }
 
-result ze_queue::submit_prefetch(prefetch_operation &, const dag_node_ptr& node) {
-  return make_success();
+result ze_queue::submit_prefetch(prefetch_operation &, const dag_node_ptr&) {
+  return submit_noop();
 }
 
 result ze_queue::submit_memset(memset_operation& op, const dag_node_ptr& node) {
@@ -334,14 +333,46 @@ result ze_queue::submit_memset(memset_operation& op, const dag_node_ptr& node) {
   return make_success();
 }
 
+result ze_queue::submit_noop() {
+  std::lock_guard<std::mutex> lock{_mutex};
+  const auto& waits = get_enqueued_synchronization_ops();
+  if(waits.empty() ||
+     (waits.size() == 1 && waits.front() == _last_submitted_op_event))
+    return make_success();
+
+  // Include the previous submission as well as any deferred stream waits.
+  auto completion_evt = create_event();
+  if(!completion_evt)
+    return make_error(__acpp_here(),
+                      error_info{"ze_queue: Could not create barrier event"});
+
+  auto wait_events = get_enqueued_event_handles();
+  ze_result_t err = zeCommandListAppendBarrier(
+      _command_list,
+      static_cast<ze_node_event *>(completion_evt.get())->get_event_handle(),
+      static_cast<uint32_t>(wait_events.size()), wait_events.data());
+  if(err != ZE_RESULT_SUCCESS) {
+    return make_error(
+        __acpp_here(),
+        error_info{"ze_queue: zeCommandListAppendBarrier() failed",
+                   error_code{"ze", static_cast<int>(err)}});
+  }
+  register_submitted_op(completion_evt);
+  return make_success();
+}
+
 result ze_queue::wait() {
   std::shared_ptr<dag_node_event> _last_event;
   {
     std::lock_guard<std::mutex> lock{_mutex};
     _last_event = _last_submitted_op_event;
   }
-  if(_last_event)
+  if(_last_event) {
     _last_event->wait();
+    // Another submission may have extended the last batch while we waited.
+    std::lock_guard<std::mutex> lock{_mutex};
+    retire_completed_wait_batches();
+  }
   return make_success();
 }
 
@@ -387,7 +418,10 @@ result ze_queue::submit_external_wait_for(const dag_node_ptr& node) {
 
 result ze_queue::query_status(inorder_queue_status &status) {
   std::lock_guard<std::mutex> lock{_mutex};
-  status = inorder_queue_status{this->_last_submitted_op_event->is_complete()};
+  status = inorder_queue_status{!_last_submitted_op_event ||
+                                _last_submitted_op_event->is_complete()};
+  if(status.is_complete())
+    _wait_batches.clear();
   return make_success();
 }
 
@@ -419,7 +453,26 @@ ze_queue::get_enqueued_event_handles() const {
   return evts;
 }
 
+void ze_queue::retire_completed_wait_batches() {
+  while(!_wait_batches.empty() &&
+        _wait_batches.front().completion->is_complete())
+    _wait_batches.pop_front();
+}
+
 void ze_queue::register_submitted_op(std::shared_ptr<dag_node_event> evt) {
+  // Level Zero borrows the wait handles until the consuming command completes.
+  // Retire them in submission order without polling the driver on every command.
+  constexpr std::size_t batch_size = 64;
+  if(_wait_batches.empty() || _wait_batches.back().events.size() >= batch_size) {
+    retire_completed_wait_batches();
+    _wait_batches.emplace_back();
+    _wait_batches.back().events.reserve(batch_size);
+  }
+  auto& batch = _wait_batches.back();
+  for(auto& wait : _enqueued_synchronization_ops)
+    batch.events.push_back(std::move(wait));
+  batch.completion = evt;
+
   _last_submitted_op_event = evt;
   _enqueued_synchronization_ops.clear();
   _enqueued_synchronization_ops.push_back(evt);

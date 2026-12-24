@@ -1277,6 +1277,33 @@ BOOST_AUTO_TEST_CASE(coarse_grained_events_cross_queue_deadlock) {
   sycl::free(dev4,   q2);
   sycl::free(dev5,   q1);
 }
+
+BOOST_AUTO_TEST_CASE(coarse_grained_events_cross_backend_deadlock) {
+  const sycl::property_list props{sycl::property::queue::in_order{}};
+  sycl::queue device{props};
+  sycl::queue host{device.get_context(), sycl::host_selector{}, props};
+  if (device.get_device() == host.get_device() ||
+      !device.get_device().has(sycl::aspect::usm_shared_allocations))
+    return;
+
+  constexpr std::size_t size = 1 << 20;
+  auto *data = sycl::malloc_shared<unsigned char>(size, device);
+  BOOST_REQUIRE(data != nullptr);
+
+  // First-use initialization can otherwise let the host finish before the wait.
+  device.memset(data, 0, size).wait_and_throw();
+  auto ready = host.submit(
+      {sycl::property::command_group::AdaptiveCpp_coarse_grained_events{}},
+      [&](sycl::handler &cgh) { cgh.memset(data, 1, size); });
+  auto filled = device.memset(data, 2, size / 2, ready);
+  // Waiting for the entire host queue instead of just ready would also wait
+  // for this command, which itself depends on the device fill.
+  host.memset(data, 3, 1, filled).wait_and_throw();
+  BOOST_CHECK(data[0] == 3);
+  BOOST_CHECK(data[1] == 2);
+  BOOST_CHECK(data[size - 1] == 1);
+  sycl::free(data, device);
+}
 #endif
 
 #ifdef ACPP_EXT_SPECIALIZED

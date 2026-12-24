@@ -8,6 +8,7 @@
  * See file LICENSE in the project root for full license details.
  */
 // SPDX-License-Identifier: BSD-2-Clause
+#include <algorithm>
 #include "hipSYCL/runtime/error.hpp"
 #include "hipSYCL/runtime/ocl/ocl_hardware_manager.hpp"
 #include "hipSYCL/runtime/ocl/ocl_usm.hpp"
@@ -539,6 +540,15 @@ public:
     if (err == CL_SUCCESS && (cap & CL_DEVICE_SVM_COARSE_GRAIN_BUFFER)) {
       _is_available = true;
     }
+
+    std::lock_guard<std::mutex> lock{instances().mutex};
+    instances().list.push_back(this);
+  }
+
+  ~ocl_usm_coarse_grained_svm() {
+    std::lock_guard<std::mutex> lock{instances().mutex};
+    auto& l = instances().list;
+    l.erase(std::remove(l.begin(), l.end(), this), l.end());
   }
 
   virtual bool is_available() const override {
@@ -608,10 +618,12 @@ public:
       return CL_INVALID_PLATFORM;
     }
 
-    if(!find_allocation(ptr, [&](std::size_t allocation_index, const alloc_info& info) {
-      _allocations.erase(_allocations.begin()+allocation_index);
-      _alloc_infos.erase(_alloc_infos.begin()+allocation_index);
-      clSVMFree(_ctx.get(), ptr);
+    if(!any_instance([&](ocl_usm_coarse_grained_svm& owner) {
+      return owner.find_allocation(ptr, [&](std::size_t allocation_index, const alloc_info& info) {
+        owner._allocations.erase(owner._allocations.begin()+allocation_index);
+        owner._alloc_infos.erase(owner._alloc_infos.begin()+allocation_index);
+        clSVMFree(owner._ctx.get(), ptr);
+      });
     })) {
       return CL_INVALID_MEM_OBJECT;
     }
@@ -625,13 +637,15 @@ public:
       return CL_INVALID_PLATFORM;
     }
 
-    if(find_allocation(ptr, [&](std::size_t index, const alloc_info& info){
-      out.is_from_host_backend = false;
-      out.is_usm = false;
-      out.is_optimized_host = false;
-      out.native_handle = nullptr;
-      out.native_offset = 0;
-      out.dev = _hw_mgr->get_device_id(info.dev_index);
+    if(any_instance([&](ocl_usm_coarse_grained_svm& owner) {
+      return owner.find_allocation(ptr, [&](std::size_t index, const alloc_info& info){
+        out.is_from_host_backend = false;
+        out.is_usm = false;
+        out.is_optimized_host = false;
+        out.native_handle = nullptr;
+        out.native_offset = 0;
+        out.dev = _hw_mgr->get_device_id(info.dev_index);
+      });
     })) {
       return CL_SUCCESS;
     } else {
@@ -685,6 +699,29 @@ public:
 
 
 private:
+
+  // SYCL contexts with several devices ask the allocator of only one of them
+  // about pointers, so every instance must also know what the others allocated.
+  struct instance_list {
+    std::mutex mutex;
+    std::vector<ocl_usm_coarse_grained_svm*> list;
+  };
+
+  static instance_list& instances() {
+    static instance_list* l = new instance_list{}; // outlives all instances
+    return *l;
+  }
+
+  template<class F>
+  bool any_instance(F f) {
+    if(f(*this))
+      return true;
+    std::lock_guard<std::mutex> lock{instances().mutex};
+    for(auto* i : instances().list)
+      if(i != this && i->_hw_mgr == _hw_mgr && f(*i))
+        return true;
+    return false;
+  }
 
   template<class Handler>
   bool find_allocation(const void* ptr, Handler h) {

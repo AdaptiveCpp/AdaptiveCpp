@@ -97,7 +97,7 @@ public:
   virtual bool has_usm_atomic_host_allocations() const override {
     if(!_is_available)
       return false;
-    return (info_query<CL_DEVICE_DEVICE_MEM_CAPABILITIES_INTEL, cl_bitfield>(
+    return (info_query<CL_DEVICE_HOST_MEM_CAPABILITIES_INTEL, cl_bitfield>(
                _dev) &
            CL_UNIFIED_SHARED_MEMORY_ATOMIC_ACCESS_INTEL) != 0;
   }
@@ -356,7 +356,7 @@ public:
     
     if (err == CL_SUCCESS && (cap & CL_DEVICE_SVM_FINE_GRAIN_SYSTEM)) {
       _is_available = true;
-      if(cap & (cap & CL_DEVICE_SVM_ATOMICS))
+      if(cap & CL_DEVICE_SVM_ATOMICS)
         _has_atomics = true;
     }
   }

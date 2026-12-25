@@ -181,14 +181,26 @@ bool atomic_write(const std::string &filename, const std::string &data) {
   fs::path tmp_path = p.parent_path() / temp_file;
 
   std::ofstream ostr{tmp_path, std::ios::binary|std::ios::out|std::ios::trunc};
-  
+
   if(!ostr.is_open())
     return false;
-  
+
   ostr.write(data.data(), data.size());
   ostr.close();
 
-  fs::rename(tmp_path, p);
+  std::error_code ec;
+
+  if(!ostr) {
+    fs::remove(tmp_path, ec);
+    return false;
+  }
+
+  fs::rename(tmp_path, p, ec);
+
+  if(ec) {
+    fs::remove(tmp_path, ec);
+    return false;
+  }
 
   return true;
 }

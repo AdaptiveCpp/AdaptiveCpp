@@ -501,4 +501,133 @@ BOOST_AUTO_TEST_CASE(buffer_uninitialized) {
   }
 }
 
+// SYCL 2020: the minimum number of elements in a buffer is zero, and hostData
+// may be a null pointer if bufferRange.size() is zero.
+BOOST_AUTO_TEST_CASE(buffer_zero_size_null_host_pointer) {
+  namespace s = sycl;
+
+  int* mutable_ptr = nullptr;
+  const int* const_ptr = nullptr;
+  std::vector<int> empty_vector;
+  const std::vector<int> const_empty_vector;
+
+  s::buffer<int> mutable_buf{mutable_ptr, s::range<1>{0}};
+  s::buffer<int> const_buf{const_ptr, s::range<1>{0}};
+  s::buffer<int> container_buf{empty_vector};
+  s::buffer<int> const_container_buf{const_empty_vector};
+  s::buffer<int> iterator_buf{empty_vector.begin(), empty_vector.end()};
+  s::buffer<int, 2> buf_2d{mutable_ptr, s::range<2>{4, 0}};
+
+  BOOST_CHECK(mutable_buf.size() == 0);
+  BOOST_CHECK(const_buf.size() == 0);
+  BOOST_CHECK(container_buf.size() == 0);
+  BOOST_CHECK(const_container_buf.size() == 0);
+  BOOST_CHECK(iterator_buf.size() == 0);
+  BOOST_CHECK(buf_2d.get_range() == (s::range<2>{4, 0}));
+}
+
+BOOST_AUTO_TEST_CASE(buffer_zero_size_range_boundary) {
+  namespace s = sycl;
+
+  int value = 17;
+  int result = 0;
+  {
+    s::buffer<int> zero{s::range<1>{0}};
+    s::buffer<int> one{&value, s::range<1>{1}};
+    BOOST_CHECK(zero.size() == 0);
+    BOOST_CHECK(zero.byte_size() == 0);
+    BOOST_CHECK(one.size() == 1);
+
+    s::queue q;
+    q.submit([&](s::handler& cgh) {
+      auto acc = one.get_access<s::access::mode::read>(cgh);
+      cgh.copy(acc, &result);
+    }).wait();
+  }
+  BOOST_CHECK(result == 17);
+}
+
+BOOST_AUTO_TEST_CASE(buffer_zero_size_accessors_and_copies) {
+  namespace s = sycl;
+  s::queue q;
+
+  int* null_ptr = nullptr;
+  int host_value = 17;
+  int final_value = 23;
+  {
+    s::buffer<int> buf{null_ptr, s::range<1>{0}};
+    s::buffer<int> other{&host_value, s::range<1>{0}};
+
+    {
+      s::host_accessor acc{buf};
+      BOOST_CHECK(acc.size() == 0);
+      BOOST_CHECK(acc.empty());
+    }
+    // Copies and fills involving an empty buffer must not touch host memory
+    q.submit([&](s::handler& cgh) {
+      auto acc = buf.get_access<s::access::mode::read>(cgh);
+      BOOST_CHECK(acc.size() == 0);
+      cgh.copy(acc, null_ptr);
+    });
+    q.submit([&](s::handler& cgh) {
+      auto acc = buf.get_access<s::access::mode::read>(cgh);
+      cgh.copy(acc, &host_value);
+    });
+    q.submit([&](s::handler& cgh) {
+      auto acc = buf.get_access<s::access::mode::write>(cgh);
+      cgh.copy(null_ptr, acc);
+    });
+    q.submit([&](s::handler& cgh) {
+      auto src = buf.get_access<s::access::mode::read>(cgh);
+      auto dst = other.get_access<s::access::mode::write>(cgh);
+      cgh.copy(src, dst);
+    });
+    q.submit([&](s::handler& cgh) {
+      auto acc = buf.get_access<s::access::mode::write>(cgh);
+      cgh.fill(acc, 1);
+    });
+    q.submit([&](s::handler& cgh) {
+      auto acc = buf.get_access<s::access::mode::read>(cgh);
+      cgh.update_host(acc);
+    });
+    q.wait();
+
+    // Requested write-back of an empty buffer must not write anything
+    buf.set_final_data(&final_value);
+  }
+  BOOST_CHECK(host_value == 17);
+  BOOST_CHECK(final_value == 23);
+}
+
+BOOST_AUTO_TEST_CASE(buffer_zero_size_multiple_buffers) {
+  namespace s = sycl;
+  s::queue q;
+
+  int* null_ptr = nullptr;
+  s::buffer<int> first{null_ptr, s::range<1>{0}};
+  s::buffer<int> second{null_ptr, s::range<1>{0}};
+  s::buffer<int> alias = first;
+  BOOST_CHECK(first != second);
+  BOOST_CHECK(first == alias);
+
+  for(int i = 0; i < 2; ++i) {
+    q.submit([&](s::handler& cgh) {
+      auto a = first.get_access<s::access::mode::read_write>(cgh);
+      auto b = second.get_access<s::access::mode::read_write>(cgh);
+      auto c = alias.get_access<s::access::mode::read>(cgh);
+      cgh.single_task([=]() {
+        (void)a;
+        (void)b;
+        (void)c;
+      });
+    });
+  }
+  q.wait();
+
+  s::host_accessor first_acc{first};
+  s::host_accessor second_acc{second};
+  BOOST_CHECK(first_acc.size() == 0);
+  BOOST_CHECK(second_acc.size() == 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

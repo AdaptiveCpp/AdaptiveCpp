@@ -190,6 +190,8 @@ struct buffer_impl
   bool writes_back;
   bool destructor_waits;
   bool use_external_storage;
+  // True if the buffer was constructed with zero elements
+  bool is_empty = false;
 
   buffer_impl() {
     static std::atomic<bool> was_warning_emitted = false;
@@ -207,7 +209,7 @@ struct buffer_impl
   }
 
   ~buffer_impl() {
-    if (writes_back) {
+    if (writes_back && !is_empty) {
       if (!writeback_ptr) {
         HIPSYCL_DEBUG_WARNING
             << "buffer_impl::~buffer_impl: Writeback was requested but "
@@ -1171,6 +1173,8 @@ private:
   void copy_host_content(const T* data)
   {
     assert(_impl);
+    if(_range.size() == 0)
+      return;
     auto host_device = detail::get_host_device();
     preallocate_host_buffer();
 
@@ -1281,11 +1285,22 @@ private:
       for(int i = 0; i < dimensions; ++i)
         default_range[i] = 1;
       this->init_data_backend(default_range);
+      // The single element above only backs the runtime data region; the
+      // buffer itself remains empty.
+      this->_range = range;
+      _impl->is_empty = true;
     }
   }
 
   void init(const range<dimensions>& range, T* host_memory)
   {
+    // There is no host data to view for an empty buffer, so host_memory
+    // is permitted to be null and is never accessed.
+    if(range.size() == 0) {
+      this->init(range);
+      return;
+    }
+
     if(!host_memory)
       throw exception{make_error_code(errc::invalid),
                       "buffer: Supplied host pointer is null."};

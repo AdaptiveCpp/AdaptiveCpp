@@ -493,6 +493,12 @@ public:
       }
     }
 
+    if(src.size() == 0) {
+      // Nothing to transfer; the pointer on the other side may be null
+      AdaptiveCpp_enqueue_custom_operation([](auto&){});
+      return;
+    }
+
     std::shared_ptr<rt::buffer_data_region> data_src  = get_memory_region(src);
     std::shared_ptr<rt::buffer_data_region> data_dest = get_memory_region(dest);
 
@@ -1036,6 +1042,12 @@ private:
   void copy_ptr(accessor<T, dim, mode, tgt, variant> src, destPtr dest) {
     validate_copy_src_accessor(src);
 
+    if(src.size() == 0) {
+      // Nothing to transfer; the pointer on the other side may be null
+      AdaptiveCpp_enqueue_custom_operation([](auto&){});
+      return;
+    }
+
     std::shared_ptr<rt::buffer_data_region> data_src = get_memory_region(src);
 
     if (sizeof(T) != data_src->get_element_size())
@@ -1068,6 +1080,12 @@ private:
             accessor_variant variant, typename srcPtr>
   void copy_ptr(srcPtr src, accessor<T, dim, mode, tgt, variant> dest) {
     validate_copy_dest_accessor(dest);
+
+    if(dest.size() == 0) {
+      // Nothing to transfer; the pointer on the other side may be null
+      AdaptiveCpp_enqueue_custom_operation([](auto&){});
+      return;
+    }
 
     std::shared_ptr<rt::buffer_data_region> data_dest = get_memory_region(dest);
 

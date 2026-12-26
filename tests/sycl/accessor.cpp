@@ -249,6 +249,19 @@ BOOST_AUTO_TEST_CASE(local_accessor_pointer_find_atomic) {
     [](int lid) { return lid % 3 ? lid / 2 : 63 - lid; });
 }
 
+// The offset in bytes is an int, which is extended to the size of a pointer
+BOOST_AUTO_TEST_CASE(local_accessor_byte_offset_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int offset = 0;
+      for(int i = 0; i < lid; ++i)
+        offset = i % 3 ? offset + static_cast<int>(sizeof(int)) : offset;
+      char *p = reinterpret_cast<char*>(first) + offset;
+      return local_atomic_ref<int>{*reinterpret_cast<int*>(p)}.load();
+    },
+    [](int lid) { return lid - (lid + 2) / 3; });
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 

@@ -67,6 +67,8 @@ static bool isMultiple(const llvm::Value *V, unsigned Bits,
     return llvm::all_of(Phi->incoming_values(), Check);
   if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(V))
     return Check(Select->getTrueValue()) && Check(Select->getFalseValue());
+  if (llvm::isa<llvm::SExtInst, llvm::ZExtInst, llvm::TruncInst>(V))
+    return Check(llvm::cast<llvm::CastInst>(V)->getOperand(0));
   auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V);
   if (Op && Op->getOpcode() == llvm::Instruction::Add)
     return Check(Op->getOperand(0)) && Check(Op->getOperand(1));

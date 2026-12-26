@@ -102,6 +102,8 @@ initializing each element of an array/accessor to an invariant value.
 This pass handles this case by replacing memset intrinsics taking a dynamic length
 parameter with a naive implementation of memset which uses a loop to copy chunks to
 the destination pointer based on the size of the data type being pointed to.
+Data types which are not a scalar integer or floating point type, such as structs,
+are written as integers.
 
 ### FoldChainedGEPsPass
 

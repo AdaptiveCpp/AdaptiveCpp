@@ -10,11 +10,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "hipSYCL/compiler/llvm-to-backend/clspv/MemsetLoweringPass.hpp"
 
+#include <llvm/Analysis/Utils/Local.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+
+#include <algorithm>
 
 namespace hipsycl {
 namespace compiler {
@@ -24,11 +28,13 @@ namespace compiler {
 // memset(..., 0xAB, ...)
 //
 // i32 value => 0xABABABAB
+//
+// Floating point types get the value with the same bit pattern.
 llvm::Value *buildSplatValue(llvm::IRBuilder<> &B, llvm::Value *ByteVal,
                              llvm::Type *ElemTy) {
   llvm::LLVMContext &Ctx = B.getContext();
-  if (!ElemTy->isIntegerTy()) {
-    llvm_unreachable("Expected Integer Type");
+  if (!ElemTy->isIntegerTy() && !ElemTy->isFloatingPointTy()) {
+    llvm_unreachable("Expected Integer or Floating Point Type");
   }
 
   auto *ByteConstI = llvm::dyn_cast<llvm::ConstantInt>(ByteVal);
@@ -38,13 +44,27 @@ llvm::Value *buildSplatValue(llvm::IRBuilder<> &B, llvm::Value *ByteVal,
 
   uint64_t ByteConst = ByteConstI->getZExtValue();
 
-  unsigned Bits = ElemTy->getIntegerBitWidth();
+  unsigned Bits = ElemTy->getScalarSizeInBits();
   llvm::APInt Pattern(Bits, 0);
   for (unsigned i = 0; i < Bits; i += 8) {
     Pattern |= llvm::APInt(Bits, ByteConst) << i;
   }
 
+  if (ElemTy->isFloatingPointTy()) {
+    return llvm::ConstantFP::get(
+        Ctx, llvm::APFloat(ElemTy->getFltSemantics(), Pattern));
+  }
+
   return llvm::ConstantInt::get(Ctx, Pattern);
+}
+
+llvm::Type *getIntTypeForAlign(llvm::LLVMContext &Ctx, uint64_t AlignVal) {
+  if (AlignVal % sizeof(uint32_t) == 0) {
+    return llvm::Type::getInt32Ty(Ctx);
+  } else if (AlignVal % sizeof(uint16_t) == 0) {
+    return llvm::Type::getInt16Ty(Ctx);
+  }
+  return llvm::Type::getInt8Ty(Ctx);
 }
 
 llvm::Type *inferDataType(llvm::MemSetInst *MS) {
@@ -58,17 +78,52 @@ llvm::Type *inferDataType(llvm::MemSetInst *MS) {
     if (!Align) {
       llvm_unreachable("Need alignment to work out type");
     }
-    const uint64_t AlignVal = Align->value();
-
-    if (AlignVal % sizeof(uint32_t) == 0) {
-      ElemTy = llvm::Type::getInt32Ty(Ctx);
-    } else if (AlignVal % sizeof(uint16_t) == 0) {
-      ElemTy = llvm::Type::Type::getInt16Ty(Ctx);
-    } else {
-      ElemTy = llvm::Type::getInt8Ty(Ctx);
-    }
+    ElemTy = getIntTypeForAlign(Ctx, Align->value());
   }
   return ElemTy;
+}
+
+// buildSplatValue() only supports scalars. If the destination is a GEP to
+// another type, such as a struct or a pointer, replace it with an equivalent
+// GEP to an integer type:
+//
+// getelementptr {float, float}, ptr %p, i64 %n
+//
+// becomes
+//
+// getelementptr i32, ptr %p, i64 (%n * 2)
+//
+// The struct GEP is not reused as the base of an integer GEP, because clspv
+// miscompiles such chains for local memory.
+void rewriteNonScalarDest(llvm::MemSetInst *MS) {
+  auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(MS->getDest());
+  if (!GEP) {
+    return;
+  }
+  llvm::Type *ElemTy = GEP->getResultElementType();
+  if (ElemTy->isIntegerTy() || ElemTy->isFloatingPointTy()) {
+    return;
+  }
+
+  const llvm::DataLayout &DL = MS->getModule()->getDataLayout();
+  llvm::IRBuilder<> Builder(MS);
+  llvm::Value *Offset = llvm::emitGEPOffset(&Builder, DL, GEP);
+
+  // The integer size has to divide the offset and the length. The length is not
+  // always a multiple of the size of ElemTy: a GEP to a struct is also a GEP to
+  // its first member.
+  uint64_t AlignVal = MS->getDestAlign().valueOrOne().value();
+  for (llvm::Value *V : {Offset, MS->getLength()}) {
+    unsigned Zeros = llvm::computeKnownBits(V, DL).countMinTrailingZeros();
+    AlignVal = std::min(AlignVal, uint64_t{1} << std::min(Zeros, 2u));
+  }
+  llvm::Type *IntTy = getIntTypeForAlign(MS->getContext(), AlignVal);
+  uint64_t IntSize = DL.getTypeStoreSize(IntTy);
+
+  llvm::Value *Index = Builder.CreateExactSDiv(
+      Offset, llvm::ConstantInt::get(Offset->getType(), IntSize));
+  MS->setDest(Builder.CreateGEP(IntTy, GEP->getPointerOperand(), Index));
+  MS->setDestAlignment(llvm::Align(IntSize));
 }
 
 void lowerMemsetStaticLen(llvm::MemSetInst *MS) {
@@ -200,6 +255,7 @@ MemsetLoweringPass::run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
   }
 
   for (llvm::MemSetInst *MS : Memsets) {
+    rewriteNonScalarDest(MS);
     if (llvm::isa<llvm::ConstantInt>(MS->getLength())) {
       lowerMemsetStaticLen(MS);
     } else {

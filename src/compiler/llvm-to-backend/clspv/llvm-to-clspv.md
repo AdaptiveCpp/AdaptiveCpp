@@ -115,8 +115,10 @@ becomes
 of a `phi` or `select` of constants, but it can once they are offsets.
 `FoldChainedGEPsPass` then turns the byte offsets into element indices.
 
-Local pointers that are stored in memory (e.g. in an array of pointers), or that
-are converted to an integer and back, are still not supported.
+Still not supported: arrays of local pointers
+([AdaptiveCpp issue #2413](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2413)),
+and local pointers converted to an integer and back
+([AdaptiveCpp issue #2414](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2414)).
 
 ## MemsetLoweringPass
 

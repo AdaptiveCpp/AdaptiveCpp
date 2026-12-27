@@ -251,7 +251,8 @@ private:
 class sscp_kernel_launcher
 {
 public:
-  template <class KernelNameTraits, rt::kernel_type type, int Dim, class Kernel>
+  template <class KernelNameTraits, rt::kernel_type type, bool MayHaveOffset,
+            int Dim, class Kernel>
   static void create(kernel_launcher_data &data, sycl::id<Dim> offset,
                      sycl::range<Dim> global_range,
                      sycl::range<Dim> local_range,
@@ -269,27 +270,31 @@ public:
 
     } else if constexpr (type == rt::kernel_type::basic_parallel_for) {
 
-      if(offset == sycl::id<Dim>{}) {
-        configure_launch_with_global_range(data,
-            __sscp_dispatch::basic_parallel_for{k, global_range}, global_range,
-            local_range, dynamic_local_memory);
-      } else {
-        configure_launch_with_global_range(data,
-            __sscp_dispatch::basic_parallel_for_offset{k, offset, global_range},
-            global_range, local_range, dynamic_local_memory);
+      if constexpr (MayHaveOffset) {
+        if (offset != sycl::id<Dim>{}) {
+          configure_launch_with_global_range(data,
+              __sscp_dispatch::basic_parallel_for_offset{k, offset, global_range},
+              global_range, local_range, dynamic_local_memory);
+          return;
+        }
       }
+      configure_launch_with_global_range(data,
+          __sscp_dispatch::basic_parallel_for{k, global_range}, global_range,
+          local_range, dynamic_local_memory);
 
     } else if constexpr (type == rt::kernel_type::ndrange_parallel_for) {
 
-      if(offset == sycl::id<Dim>{}) {
-        configure_launch_with_global_range(data,
-            __sscp_dispatch::ndrange_parallel_for<Kernel, Dim>{k}, global_range,
-            local_range, dynamic_local_memory);
-      } else {
-        configure_launch_with_global_range(data,
-            __sscp_dispatch::ndrange_parallel_for_offset<Kernel, Dim>{k, offset},
-            global_range, local_range, dynamic_local_memory);
+      if constexpr (MayHaveOffset) {
+        if (offset != sycl::id<Dim>{}) {
+          configure_launch_with_global_range(data,
+              __sscp_dispatch::ndrange_parallel_for_offset<Kernel, Dim>{k, offset},
+              global_range, local_range, dynamic_local_memory);
+          return;
+        }
       }
+      configure_launch_with_global_range(data,
+          __sscp_dispatch::ndrange_parallel_for<Kernel, Dim>{k}, global_range,
+          local_range, dynamic_local_memory);
 
     } else if constexpr (type == rt::kernel_type::hierarchical_parallel_for) {
 

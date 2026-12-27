@@ -12,6 +12,7 @@
 #define HIPSYCL_HANDLER_HPP
 
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <unordered_map>
 
@@ -303,7 +304,7 @@ public:
     else {
       auto invoker = [&](auto&& kernel, auto&&... reductions){
         this->submit_kernel<KernelName, rt::kernel_type::basic_parallel_for>(
-          sycl::id<dimensions>{}, numWorkItems,
+          std::nullopt, numWorkItems,
           get_preferred_group_size<dimensions>(),
           kernel, reductions...);
       };
@@ -323,7 +324,7 @@ public:
     else {
       auto invoker = [&](auto&& kernel, auto&&... reductions){
         this->submit_kernel<KernelName, rt::kernel_type::basic_parallel_for>(
-          sycl::id<1>{}, numWorkItems,
+          std::nullopt, numWorkItems,
           get_preferred_group_size<1>(),
           kernel, reductions...);
       };
@@ -555,7 +556,7 @@ public:
 
 
     this->submit_kernel<__acpp_unnamed_kernel, rt::kernel_type::basic_parallel_for>(
-        sycl::id<dim>{}, get_range(dest),
+        std::nullopt, get_range(dest),
         get_preferred_group_size<dim>(),
         detail::kernels::fill_kernel{dest, src});
   }
@@ -634,7 +635,7 @@ public:
 
       this->submit_kernel<__acpp_unnamed_kernel,
                           rt::kernel_type::basic_parallel_for>(
-          sycl::id<1>{}, sycl::range<1>{count},
+          std::nullopt, sycl::range<1>{count},
           get_preferred_group_size<1>(),
           detail::kernels::fill_kernel_usm{typed_ptr, pattern});
     }
@@ -841,7 +842,7 @@ private:
       previous_event =
           this->submit_kernel_impl<__acpp_unnamed_kernel,
                                    rt::kernel_type::ndrange_parallel_for>(
-              {}, sycl::range{num_groups * wg_size}, sycl::range{wg_size},
+              std::nullopt, sycl::range{num_groups * wg_size}, sycl::range{wg_size},
               kernel, local_mem, req_list);
     };
 
@@ -897,8 +898,8 @@ private:
     previous_event =
         this->submit_kernel_impl<__acpp_unnamed_kernel,
                                  rt::kernel_type::ndrange_parallel_for>(
-            {}, global_range, local_range, main_kernel, main_kernel_local_mem,
-            _requirements);
+            std::nullopt, global_range, local_range, main_kernel,
+            main_kernel_local_mem, _requirements);
 
     engine.run_additional_kernels(ndrange_launcher, plan);
 
@@ -907,8 +908,8 @@ private:
 
   // Kernel submission with reductions
   template <class KernelName, rt::kernel_type KernelType, class KernelFuncType,
-            int Dim, typename... Reductions>
-  void submit_kernel(sycl::id<Dim> offset, sycl::range<Dim> global_range,
+            int Dim, class Offset, typename... Reductions>
+  void submit_kernel(Offset offset, sycl::range<Dim> global_range,
                      sycl::range<Dim> local_range, KernelFuncType f,
                      Reductions... reductions) {
     static_assert(sizeof...(reductions) > 0,
@@ -985,8 +986,8 @@ private:
 
   // Plain kernel submission without reductions
   template <class KernelName, rt::kernel_type KernelType, class KernelFuncType,
-            int Dim>
-  void submit_kernel(sycl::id<Dim> offset, sycl::range<Dim> global_range,
+            int Dim, class Offset>
+  void submit_kernel(Offset offset, sycl::range<Dim> global_range,
                      sycl::range<Dim> local_range, KernelFuncType f) {
 
     std::size_t local_mem_size = _local_mem_allocator.get_allocation_size();
@@ -996,9 +997,9 @@ private:
   }
 
   template <class KernelName, rt::kernel_type KernelType, class KernelFuncType,
-            int Dim>
+            int Dim, class Offset>
   rt::dag_node_ptr
-  submit_kernel_impl(sycl::id<Dim> offset, sycl::range<Dim> global_range,
+  submit_kernel_impl(Offset offset, sycl::range<Dim> global_range,
                      sycl::range<Dim> local_range, KernelFuncType f,
                      std::size_t local_mem_size,
                      const rt::requirements_list &req_list) {

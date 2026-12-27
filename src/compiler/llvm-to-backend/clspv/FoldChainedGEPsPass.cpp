@@ -32,12 +32,14 @@
 
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
 
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
 
 namespace hipsycl {
@@ -80,7 +82,7 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
   if (ElemTy->isVoidTy() || !ElemTy->isSized())
     return nullptr;
 
-  llvm::TypeSize ElemTSz = DL.getTypeStoreSize(ElemTy);
+  llvm::TypeSize ElemTSz = DL.getTypeAllocSize(ElemTy);
   if (ElemTSz.isScalable() || ElemTSz.getFixedValue() == 0)
     return nullptr;
 
@@ -124,6 +126,74 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
   return NewGEP;
 }
 
+/// Rewrite any chain of GEPs into the global array that holds local memory:
+///   gep [4 x T], (gep S, (gep i8, ptr addrspace(3) @array, C), i64 n), 0, i64 m
+/// as one index in elements of the array:
+///   gep i32, ptr addrspace(3) @array, i64 (C/4 + n*sizeof(S)/4 + m*sizeof(T)/4)
+///
+/// Local accessors are slices of that array. When their element type is not the
+/// array's, clspv drops indices from such chains, e.g. for float.
+static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
+                                             const llvm::DataLayout &DL) {
+  constexpr unsigned LocalAddrSpace = 3;
+  if (GEP->getPointerAddressSpace() != LocalAddrSpace ||
+      GEP->getType()->isVectorTy())
+    return nullptr;
+
+#if LLVM_VERSION_MAJOR < 20
+  llvm::MapVector<llvm::Value *, llvm::APInt> Scales;
+#else
+  llvm::SmallMapVector<llvm::Value *, llvm::APInt, 4> Scales;
+#endif
+  llvm::Type *IdxTy = DL.getIndexType(GEP->getType());
+  llvm::APInt Offset(IdxTy->getIntegerBitWidth(), 0);
+  llvm::Value *Base = GEP;
+  while (auto *Op = llvm::dyn_cast<llvm::GEPOperator>(Base)) {
+    if (!Op->collectOffset(DL, Offset.getBitWidth(), Scales, Offset))
+      return nullptr;
+    Base = Op->getPointerOperand();
+  }
+  auto *Array = llvm::dyn_cast<llvm::GlobalVariable>(Base);
+  if (!Array || !Array->getValueType()->isArrayTy())
+    return nullptr;
+  llvm::Type *ElemTy = Array->getValueType()->getArrayElementType();
+  if (!ElemTy->isIntegerTy())
+    return nullptr;
+
+  // GEP indices advance by the alloc size, e.g. 4 bytes for <3 x i8>
+  int64_t ElemBytes = DL.getTypeAllocSize(ElemTy).getFixedValue();
+  // clspv needs the exact type for accesses smaller than the array's elements
+  for (auto *U : GEP->users()) {
+    if (llvm::getLoadStorePointerOperand(U) != GEP)
+      continue;
+    llvm::Type *AccessTy = llvm::getLoadStoreType(U);
+    llvm::TypeSize AccessSize = DL.getTypeAllocSize(AccessTy);
+    if (AccessSize.isScalable() || AccessSize.isZero())
+      return nullptr;
+    if (static_cast<int64_t>(AccessSize.getFixedValue()) < ElemBytes) {
+      ElemTy = AccessTy;
+      ElemBytes = AccessSize.getFixedValue();
+    }
+  }
+
+  if (Offset.srem(ElemBytes) != 0)
+    return nullptr;
+  for (auto &[V, Scale] : Scales)
+    if (Scale.srem(ElemBytes) != 0)
+      return nullptr;
+
+  llvm::IRBuilder<> Builder(GEP);
+  auto Const = [&](const llvm::APInt &Bytes) {
+    return llvm::ConstantInt::getSigned(IdxTy, Bytes.getSExtValue() / ElemBytes);
+  };
+  llvm::Value *Index = Const(Offset);
+  for (auto &[V, Scale] : Scales)
+    Index = Builder.CreateAdd(
+        Index,
+        Builder.CreateMul(Builder.CreateSExtOrTrunc(V, IdxTy), Const(Scale)));
+  return Builder.CreateGEP(ElemTy, Array, {Index}, GEP->getName());
+}
+
 } // namespace
 
 llvm::PreservedAnalyses
@@ -153,7 +223,9 @@ FoldChainedGEPsPass::run(llvm::Function &F,
     auto *InnerGEP =
         llvm::dyn_cast<llvm::GetElementPtrInst>(Outer->getPointerOperand());
 
-    auto *NewGEP = tryFoldChainedGEP(Outer, DL);
+    llvm::Value *NewGEP = tryFlattenLocalMemoryGEP(Outer, DL);
+    if (!NewGEP)
+      NewGEP = tryFoldChainedGEP(Outer, DL);
     if (!NewGEP)
       continue;
 

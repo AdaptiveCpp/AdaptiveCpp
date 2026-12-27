@@ -13,6 +13,7 @@
 #include "hipSYCL/sycl/libkernel/accessor.hpp"
 #include "hipSYCL/sycl/access.hpp"
 #include "sycl_test_suite.hpp"
+#include "group_functions/group_functions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +71,70 @@ BOOST_AUTO_TEST_CASE(local_accessors) {
     size_t computed = host_buf[i * local_size];
     BOOST_TEST(computed == expected);
   }
+}
+
+using local_accessor_types = boost::mp11::mp_list<char, short, int, float, long long,
+  sycl::char3, sycl::short2, sycl::float2, sycl::float4>;
+
+// Accessors after the first start at an offset inside the local memory
+BOOST_AUTO_TEST_CASE_TEMPLATE(multiple_local_accessors, T, local_accessor_types) {
+  constexpr size_t size = 64;
+
+  sycl::queue queue;
+  std::vector<T> result(size);
+  {
+    sycl::buffer<T, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<int, 1> first{1, cgh};
+      sycl::local_accessor<T, 1> second{size, cgh};
+      sycl::local_accessor<T, 1> third{size, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const size_t lid = item.get_local_id(0);
+          if(lid == 0) first[0] = 1;
+          second[lid] = detail::initialize_type<T>(lid);
+          third[size - 1 - lid] = detail::initialize_type<T>(lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = static_cast<T>(second[size - 1 - lid] + third[lid] + static_cast<T>(first[0]));
+        });
+    });
+  }
+
+  for(size_t i = 0; i < size; ++i) {
+    const T value = detail::initialize_type<T>(size - 1 - i);
+    const T expected = static_cast<T>(value + value + static_cast<T>(1));
+    BOOST_TEST(detail::compare_type(result[i], expected));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(local_accessor_of_arrays) {
+  constexpr size_t size = 64;
+
+  sycl::queue queue;
+  std::vector<float> result(size);
+  {
+    sycl::buffer<float, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<int, 1> first{1, cgh};
+      sycl::local_accessor<std::array<float, 4>, 1> second{size / 4, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const size_t lid = item.get_local_id(0);
+          const size_t other = size - 1 - lid;
+          if(lid == 0) first[0] = 1;
+          second[lid / 4][lid % 4] = static_cast<float>(lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = second[other / 4][other % 4] + first[0];
+        });
+    });
+  }
+
+  for(size_t i = 0; i < size; ++i)
+    BOOST_TEST(result[i] == static_cast<float>(size - i));
 }
 
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){

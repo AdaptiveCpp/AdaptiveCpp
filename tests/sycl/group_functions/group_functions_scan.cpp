@@ -1110,6 +1110,53 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(group_exclusive_scan_bit_xor, T, test_types) {
   }
 }
 
+BOOST_AUTO_TEST_CASE(group_scan_mixed_type_alignment) {
+  if (sycl::device{}.get_backend() == sycl::backend::vk) {
+    BOOST_TEST_MESSAGE("group functions not yet stable on VK backend");
+    return;
+  }
+
+  sycl::queue q;
+  // local_size * sizeof(int32_t) = 12, which is not a multiple of alignof(int64_t) = 8.
+  constexpr size_t local_size = 3;
+  constexpr int64_t init = 10;
+  std::vector<int32_t> input{1, 2, 3};
+  std::vector<int64_t> excl_out(local_size, 0);
+  std::vector<int64_t> incl_out(local_size, 0);
+
+  {
+    sycl::buffer<int32_t, 1> in_buf(input.data(), sycl::range<1>{local_size});
+    sycl::buffer<int64_t, 1> excl_buf(excl_out.data(), sycl::range<1>{local_size});
+    sycl::buffer<int64_t, 1> incl_buf(incl_out.data(), sycl::range<1>{local_size});
+
+    q.submit([&](sycl::handler &cgh) {
+      auto in_acc = in_buf.get_access<sycl::access::mode::read>(cgh);
+      auto excl_acc = excl_buf.get_access<sycl::access::mode::write>(cgh);
+      auto incl_acc = incl_buf.get_access<sycl::access::mode::write>(cgh);
+
+      cgh.parallel_for(
+          sycl::nd_range<1>{sycl::range<1>{local_size}, sycl::range<1>{local_size}},
+          [=](sycl::nd_item<1> it) {
+            const size_t gid = it.get_global_linear_id();
+            const int32_t v = in_acc[gid];
+            auto g = it.get_group();
+            excl_acc[gid] = sycl::exclusive_scan_over_group(
+                g, v, init, std::plus<int64_t>{});
+            incl_acc[gid] = sycl::inclusive_scan_over_group(
+                g, v, std::plus<int64_t>{}, init);
+          });
+    });
+    q.wait_and_throw();
+  }
+
+  const std::vector<int64_t> expected_excl{10, 11, 13};
+  const std::vector<int64_t> expected_incl{11, 13, 16};
+  for (size_t i = 0; i < local_size; ++i) {
+    BOOST_TEST(excl_out[i] == expected_excl[i]);
+    BOOST_TEST(incl_out[i] == expected_incl[i]);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif

@@ -356,6 +356,12 @@ T __acpp_reduce_over_group(sub_group g, T x, BinaryOperation binary_op) {
 
 // exclusive_scan
 namespace detail { // until scoped-parallelism can be detected
+template <typename T>
+ACPP_KERNEL_TARGET inline size_t __acpp_align_up_offset(size_t offset) {
+  constexpr size_t alignment = alignof(T);
+  return (offset + alignment - 1) & ~(alignment - 1);
+}
+
 template<typename Group, typename InPtr, typename OutPtr, typename T, typename BinaryOperation,
           std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
 ACPP_KERNEL_TARGET
@@ -377,7 +383,10 @@ template <int Dim, typename V, typename T, typename BinaryOperation>
 ACPP_KERNEL_TARGET T __acpp_exclusive_scan_over_group(
     group<Dim> g, V x, T init, BinaryOperation binary_op) {
   V * input = static_cast<V *>(g.get_local_memory_ptr());
-  T * scratch = reinterpret_cast<T *>(static_cast<char *>(g.get_local_memory_ptr()) + g.get_local_range().size() * sizeof(V));
+  const size_t scratch_offset =
+      detail::__acpp_align_up_offset<T>(g.get_local_range().size() * sizeof(V));
+  T * scratch = reinterpret_cast<T *>(
+      static_cast<char *>(g.get_local_memory_ptr()) + scratch_offset);
   const size_t lid = g.get_local_linear_id();
 
   input[lid] = x;
@@ -431,7 +440,10 @@ template <int Dim, typename V, typename T, typename BinaryOperation>
 ACPP_KERNEL_TARGET T __acpp_inclusive_scan_over_group(
     group<Dim> g, V x, BinaryOperation binary_op, T init) {
   V * input = static_cast<V *>(g.get_local_memory_ptr());
-  T * scratch = reinterpret_cast<T *>(static_cast<char *>(g.get_local_memory_ptr()) + g.get_local_range().size() * sizeof(V));
+  const size_t scratch_offset =
+      detail::__acpp_align_up_offset<T>(g.get_local_range().size() * sizeof(V));
+  T * scratch = reinterpret_cast<T *>(
+      static_cast<char *>(g.get_local_memory_ptr()) + scratch_offset);
   const size_t lid = g.get_local_linear_id();
 
   input[lid] = x;

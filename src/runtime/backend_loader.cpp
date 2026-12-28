@@ -81,43 +81,90 @@ hipsycl::rt::backend *create_backend(void *plugin_handle) {
 std::vector<fs::path> get_plugin_search_paths()
 {
   std::vector<fs::path> paths;
+
+  auto add_unique_dir = [&](fs::path candidate) {
+    if (candidate.empty())
+      return;
+
+    std::error_code ec;
+    if (!fs::is_directory(candidate, ec))
+      return;
+
+    for (const auto& existing : paths) {
+      if (fs::equivalent(candidate, existing, ec))
+        return;
+    }
+
+    paths.emplace_back(std::move(candidate));
+  };
+
 #ifndef _WIN32
-  #define ACPP_BACKEND_LIB_FOLDER "lib"
+  constexpr const char* backend_lib_folder = "lib";
+  constexpr char path_list_sep = ':';
+#else
+  constexpr const char* backend_lib_folder = "bin";
+  constexpr char path_list_sep = ';';
+#endif
+
+  // 1. Highest priority: explicit user override via ACPP_RT_PLUGIN_PATH (supports PATH-style lists)
+  if (const char* env_p = std::getenv("ACPP_RT_PLUGIN_PATH")) {
+    std::string_view env_view{env_p};
+    size_t start = 0;
+    while (start <= env_view.size()) {
+      size_t end = env_view.find(path_list_sep, start);
+      std::string_view token = (end == std::string_view::npos)
+                                   ? env_view.substr(start)
+                                   : env_view.substr(start, end - start);
+      if (!token.empty()) {
+        fs::path p{token};
+#ifdef _WIN32
+        std::error_code ec;
+        if (fs::is_directory(p, ec))
+          AddDllDirectory(p.c_str());
+#endif
+        add_unique_dir(std::move(p));
+      }
+      if (end == std::string_view::npos)
+        break;
+      start = end + 1;
+    }
+  }
+
+  // 2. Relative to the loaded libacpp-rt shared library (installed layout + CMake build tree)
+#ifndef _WIN32
   Dl_info info;
-  if (dladdr(reinterpret_cast<void*>(&get_plugin_search_paths), &info)) {
-    paths.emplace_back(fs::path{info.dli_fname}.parent_path() / "hipSYCL");
+  if (dladdr(reinterpret_cast<void*>(&get_plugin_search_paths), &info) && info.dli_fname) {
+    fs::path rt_dir = fs::path{info.dli_fname}.parent_path();
+    add_unique_dir(rt_dir / "hipSYCL");
+    add_unique_dir(rt_dir); // Allows running directly from CMake build directory without env vars
   }
 #else
-  #define ACPP_BACKEND_LIB_FOLDER "bin"
-
-  if(HMODULE handle = GetModuleHandleA(HIPSYCL_RT_LIBRARY_NAME))
-  {
+  if (HMODULE handle = GetModuleHandleA(HIPSYCL_RT_LIBRARY_NAME)) {
     std::vector<char> path_buffer(MAX_PATH);
-    while(GetModuleFileNameA(handle, path_buffer.data(), path_buffer.size()) == path_buffer.size())
-    {
-      path_buffer.resize(path_buffer.size() * 2);
-      if(path_buffer.size() >= 1024*1024) // 1MB paths? sure. I think it's time to give up...
+    while (GetModuleFileNameA(handle, path_buffer.data(), static_cast<DWORD>(path_buffer.size())) == path_buffer.size()) {
+      if (path_buffer.size() >= 1024 * 1024)
         break;
+      path_buffer.resize(path_buffer.size() * 2);
     }
-    AddDllDirectory(fs::path{path_buffer.data()}.parent_path().c_str());
-    paths.emplace_back(fs::path{path_buffer.data()}.parent_path() / "hipSYCL");
+    fs::path rt_dir = fs::path{path_buffer.data()}.parent_path();
+    AddDllDirectory(rt_dir.c_str());
+    add_unique_dir(rt_dir / "hipSYCL");
+    add_unique_dir(rt_dir);
   }
 #endif
 
-  if(auto install_dir = hipsycl::common::filesystem::get_install_directory(); !install_dir.empty()) {
+  // 3. Relocatable install directory derived from filesystem helper
+  if (auto install_dir = hipsycl::common::filesystem::get_install_directory(); !install_dir.empty()) {
+    fs::path lib_dir = fs::path{install_dir} / backend_lib_folder;
 #ifdef _WIN32
-    AddDllDirectory((fs::path(install_dir) / ACPP_BACKEND_LIB_FOLDER).c_str());
+    AddDllDirectory(lib_dir.c_str());
 #endif
-    paths.emplace_back(fs::path(install_dir) / ACPP_BACKEND_LIB_FOLDER / "hipSYCL");
+    add_unique_dir(lib_dir / "hipSYCL");
   }
 
-  const auto install_prefixed_path = fs::path{HIPSYCL_INSTALL_PREFIX} / ACPP_BACKEND_LIB_FOLDER / "hipSYCL";
+  // 4. Hardcoded CMake install prefix fallback
+  add_unique_dir(fs::path{HIPSYCL_INSTALL_PREFIX} / backend_lib_folder / "hipSYCL");
 
-  if(paths.empty()
-      || !fs::is_directory(paths.back())
-      || (fs::is_directory(install_prefixed_path)
-          && !fs::equivalent(install_prefixed_path, paths.back())))
-    paths.emplace_back(std::move(install_prefixed_path));
   return paths;
 }
 
@@ -153,46 +200,54 @@ namespace rt {
 
 void backend_loader::query_backends() {
   std::vector<fs::path> backend_lib_paths = get_plugin_search_paths();
-  
+
 #ifdef __APPLE__
-  std::string shared_lib_extension = ".dylib";
+  constexpr std::string_view shared_lib_extension = ".dylib";
+  constexpr std::string_view plugin_prefix = "librt-backend-";
 #elif defined(_WIN32)
-  std::string shared_lib_extension = ".dll";
+  constexpr std::string_view shared_lib_extension = ".dll";
+  constexpr std::string_view plugin_prefix = "rt-backend-";
 #else
-  std::string shared_lib_extension = ".so";
+  constexpr std::string_view shared_lib_extension = ".so";
+  constexpr std::string_view plugin_prefix = "librt-backend-";
 #endif
 
-  for(const fs::path& backend_lib_path : backend_lib_paths) {
-    if(!fs::is_directory(backend_lib_path)) {
-      HIPSYCL_DEBUG_INFO << "backend_loader: Backend lib search path candidate does not exists: "
-                        << backend_lib_path << std::endl;
+  for (const fs::path& backend_lib_path : backend_lib_paths) {
+    std::error_code ec;
+    if (!fs::is_directory(backend_lib_path, ec)) {
+      HIPSYCL_DEBUG_INFO << "backend_loader: Backend lib search path candidate does not exist: "
+                         << backend_lib_path << std::endl;
       continue;
     }
 
     HIPSYCL_DEBUG_INFO << "backend_loader: Searching path for backend libs: '"
-                      << backend_lib_path << "'" << std::endl;
+                       << backend_lib_path << "'" << std::endl;
 
-    for (const fs::directory_entry &entry :
-        fs::directory_iterator(backend_lib_path)) {
+    for (const fs::directory_entry& entry : fs::directory_iterator(backend_lib_path, ec)) {
+      if (!entry.is_regular_file(ec))
+        continue;
 
-      if(fs::is_regular_file(entry.status())){
-        auto p = entry.path();
-        if (p.extension().string() == shared_lib_extension) {
-          std::string backend_name;
-          void *handle;
-          if (load_plugin(p.string(), handle, backend_name)) {
-            if(!has_backend(backend_name) && is_plugin_active(backend_name)){
-              HIPSYCL_DEBUG_INFO << "backend_loader: Successfully opened plugin: " << p
-                                << " for backend '" << backend_name << "'"
-                                << std::endl;
-              _handles.emplace_back(std::make_pair(backend_name, handle));
-            } else {
-              std::string message = "";
-              close_library(handle, message);
-              if(!message.empty()) {
-                HIPSYCL_DEBUG_ERROR << "[backend_loader] " << message << std::endl;
-              }
-            }
+      const fs::path p = entry.path();
+      const std::string filename = p.filename().string();
+
+      if (p.extension() != shared_lib_extension ||
+          filename.rfind(plugin_prefix, 0) != 0) {
+        continue;
+      }
+
+      std::string backend_name;
+      void* handle = nullptr;
+      if (load_plugin(p.string(), handle, backend_name)) {
+        if (!has_backend(backend_name) && is_plugin_active(backend_name)) {
+          HIPSYCL_DEBUG_INFO << "backend_loader: Successfully opened plugin: " << p
+                             << " for backend '" << backend_name << "'"
+                             << std::endl;
+          _handles.emplace_back(std::make_pair(backend_name, handle));
+        } else {
+          std::string message;
+          close_library(handle, message);
+          if (!message.empty()) {
+            HIPSYCL_DEBUG_ERROR << "[backend_loader] " << message << std::endl;
           }
         }
       }

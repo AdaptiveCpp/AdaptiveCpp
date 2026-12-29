@@ -34,6 +34,24 @@ BOOST_AUTO_TEST_CASE(queue_wait) {
               sycl::info::event_command_status::complete);
 }
 
+BOOST_AUTO_TEST_CASE(event_outlives_queue) {
+  sycl::event last;
+  {
+    sycl::queue q;
+    if (!q.get_device().has(sycl::aspect::usm_device_allocations))
+      return;
+
+    auto *data = sycl::malloc_device<int>(1, q);
+    BOOST_REQUIRE(data != nullptr);
+    last = q.memset(data, 0, sizeof(int));
+    last.wait_and_throw();
+    sycl::free(data, q);
+  }
+  // The event can be the last object keeping the runtime alive.
+  BOOST_CHECK(last.get_info<sycl::info::event::command_execution_status>() ==
+              sycl::info::event_command_status::complete);
+}
+
 BOOST_AUTO_TEST_CASE(queue_memcpy_host_to_host) {
   sycl::queue q{sycl::property::queue::in_order{}};
   if (q.get_device().has(sycl::aspect::usm_host_allocations)) {

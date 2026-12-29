@@ -356,6 +356,12 @@ T __acpp_reduce_over_group(sub_group g, T x, BinaryOperation binary_op) {
 
 // exclusive_scan
 namespace detail { // until scoped-parallelism can be detected
+template <typename V, typename T>
+union __acpp_scan_scratch_slot {
+  V input;
+  T output;
+};
+
 template<typename Group, typename InPtr, typename OutPtr, typename T, typename BinaryOperation,
           std::enable_if_t<is_group_v<std::decay_t<Group>>, bool> = true>
 ACPP_KERNEL_TARGET
@@ -376,17 +382,28 @@ OutPtr __acpp_leader_exclusive_scan(Group g, InPtr first, InPtr last, OutPtr res
 template <int Dim, typename V, typename T, typename BinaryOperation>
 ACPP_KERNEL_TARGET T __acpp_exclusive_scan_over_group(
     group<Dim> g, V x, T init, BinaryOperation binary_op) {
-  V * input = static_cast<V *>(g.get_local_memory_ptr());
-  T * scratch = reinterpret_cast<T *>(static_cast<char *>(g.get_local_memory_ptr()) + g.get_local_range().size() * sizeof(V));
+  using slot_t = detail::__acpp_scan_scratch_slot<V, T>;
+  slot_t *scratch = static_cast<slot_t *>(g.get_local_memory_ptr());
   const size_t lid = g.get_local_linear_id();
 
-  input[lid] = x;
+  scratch[lid].input = x;
   __acpp_group_barrier(g);
 
-  detail::__acpp_leader_exclusive_scan(g, input, input + g.get_local_range().size(), scratch, init, binary_op);
+  if (g.leader()) {
+    const size_t lrange = g.get_local_range().size();
+    if (lrange > 0) {
+      T acc = init;
+      for (size_t i = 0; i + 1 < lrange; ++i) {
+        const V val = scratch[i].input;
+        scratch[i].output = acc;
+        acc = binary_op(acc, val);
+      }
+      scratch[lrange - 1].output = acc;
+    }
+  }
   __acpp_group_barrier(g);
-  
-  T tmp = scratch[lid];
+
+  T tmp = scratch[lid].output;
   __acpp_group_barrier(g);
 
   return tmp;
@@ -430,17 +447,24 @@ __acpp_leader_inclusive_scan(Group g, InPtr first, InPtr last, OutPtr result,
 template <int Dim, typename V, typename T, typename BinaryOperation>
 ACPP_KERNEL_TARGET T __acpp_inclusive_scan_over_group(
     group<Dim> g, V x, BinaryOperation binary_op, T init) {
-  V * input = static_cast<V *>(g.get_local_memory_ptr());
-  T * scratch = reinterpret_cast<T *>(static_cast<char *>(g.get_local_memory_ptr()) + g.get_local_range().size() * sizeof(V));
+  using slot_t = detail::__acpp_scan_scratch_slot<V, T>;
+  slot_t *scratch = static_cast<slot_t *>(g.get_local_memory_ptr());
   const size_t lid = g.get_local_linear_id();
 
-  input[lid] = x;
+  scratch[lid].input = x;
   __acpp_group_barrier(g);
 
-  detail::__acpp_leader_inclusive_scan(g, input, input + g.get_local_range().size(), scratch, binary_op, init);
+  if (g.leader()) {
+    T acc = init;
+    const size_t lrange = g.get_local_range().size();
+    for (size_t i = 0; i < lrange; ++i) {
+      acc = binary_op(acc, scratch[i].input);
+      scratch[i].output = acc;
+    }
+  }
   __acpp_group_barrier(g);
-  
-  T tmp = scratch[lid];
+
+  T tmp = scratch[lid].output;
   __acpp_group_barrier(g);
 
   return tmp;

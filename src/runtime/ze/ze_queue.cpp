@@ -297,8 +297,6 @@ result ze_queue::submit_memcpy(memcpy_operation& op, const dag_node_ptr& node) {
 }
 
 result ze_queue::submit_kernel(kernel_operation& op, const dag_node_ptr& node) {
-  std::lock_guard<std::mutex> lock{_mutex};
-  
   rt::backend_kernel_launch_capabilities cap;
   
   cap.provide_sscp_invoker(&_sscp_code_object_invoker);
@@ -431,8 +429,10 @@ result ze_queue::submit_sscp_kernel_from_code_object(
     const rt::range<3> &group_size, unsigned local_mem_size, void **args,
     std::size_t *arg_sizes, std::size_t num_args,
     const kernel_configuration &initial_config) {
-
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
+  // Both SYCL and direct PCUDA launches pass through here. Don't hold the
+  // lock across a custom operation that may submit to the same queue.
+  std::lock_guard<std::mutex> lock{_mutex};
 
   ze_hardware_context *hw_ctx = static_cast<ze_hardware_context *>(
       _hw_manager->get_device(_device_index));

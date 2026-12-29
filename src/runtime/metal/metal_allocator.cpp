@@ -348,7 +348,10 @@ MTL::Buffer* metal_allocator::alloc_buffer(size_t size_bytes) {
   // is stable across iterations, so it must not run concurrently.
   std::lock_guard<std::mutex> lock{_mutex};
   const size_t aligned = align_up(size_bytes, _page_size);
-  const size_t stride  = metal_gpu_stride(aligned, _page_size);
+  // metal_gpu_stride() reserves the gap page that follows a buffer in GPU
+  // address space. Without unified memory there may be none (seen on an AMD
+  // Radeon Pro 5300), so reserve only the buffer itself.
+  const size_t stride  = _device->hasUnifiedMemory() ? metal_gpu_stride(aligned, _page_size) : aligned;
   void* region_ptr = nullptr;
   size_t delta = 0;
   MTL::Buffer* buffer = nullptr;

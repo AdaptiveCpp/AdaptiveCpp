@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <utility>
 
 #ifdef HIPSYCL_WITH_SSCP_COMPILER
 #include "hipSYCL/compiler/llvm-to-backend/clspv/LLVMToCLSPVFactory.hpp"
@@ -56,7 +57,7 @@ void vk_staging_allocation_map::erase(uint64_t wait_value) {
 
 vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
     : _hw_manager{hw_manager}, _device_index{device_index}, _cmd_bufs(nullptr),
-      _timeline_value(0), _semaphore(nullptr), _sscp_invoker{this},
+      _timeline_value(0), _sscp_invoker{this},
       _kernel_cache{kernel_cache::get()} {
   _dev_ctx =
       static_cast<vk_hardware_context *>(hw_manager->get_device(device_index));
@@ -85,8 +86,8 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
   // Create a timeline semaphore
   vk::StructureChain<vk::SemaphoreCreateInfo, vk::SemaphoreTypeCreateInfo>
       semaphore_info({}, {vk::SemaphoreType::eTimeline, _timeline_value});
-  _semaphore =
-      device.createSemaphore(semaphore_info.get<vk::SemaphoreCreateInfo>());
+  _semaphore = std::make_shared<vk::raii::Semaphore>(
+      device, semaphore_info.get<vk::SemaphoreCreateInfo>());
 }
 
 vk_queue::~vk_queue() {
@@ -104,7 +105,8 @@ std::shared_ptr<dag_node_event> vk_queue::create_queue_completion_event() {
 std::shared_ptr<dag_node_event> vk_queue::insert_event() {
   // Create event representing when the last command submitted to the queue has
   // completed
-  return std::make_shared<vk_node_event>(this, _timeline_value);
+  return std::make_shared<vk_node_event>(get_device(), _semaphore,
+                                         _timeline_value);
 }
 
 vk_alloc_info *vk_queue::find_or_create_allocation(vk::DeviceAddress ptr,
@@ -205,8 +207,8 @@ vk_queue::setup_staging_buffers(vk_alloc_info *src_alloc_info,
     const uint64_t signal_value = ++_timeline_value;
 
     _host_worker(
-        [=]() mutable {
-          vk::Semaphore semaphore = *_semaphore;
+        [=, profiling = _profiling]() mutable {
+          vk::Semaphore semaphore = get_semaphore();
 
           HIPSYCL_DEBUG_INFO
               << "vk_queue: staging allocation source copy async thread WAIT "
@@ -226,10 +228,10 @@ vk_queue::setup_staging_buffers(vk_alloc_info *src_alloc_info,
             print_error(__acpp_here(), error_info{err_msg});
           }
 
-          if (_profiling && _profiling->start_time) {
-            // Since we're dong work before command buffer starts executing,
+          if (profiling && profiling->start_time) {
+            // Since we're doing work before command buffer starts executing,
             // use an earlier host timestamp
-            _profiling->start_time->take_host_timestamp();
+            profiling->start_time->take_host_timestamp();
           }
 
           void *vptr = src_alloc_info->_dev_mem.mapMemory(0, size);
@@ -282,7 +284,7 @@ void vk_queue::cleanup_staging_buffers(vk_staging_allocation temp_allocs,
 
     _host_worker(
         [=, profiling = _profiling]() mutable {
-          vk::Semaphore semaphore = *_semaphore;
+          vk::Semaphore semaphore = get_semaphore();
           HIPSYCL_DEBUG_INFO
               << "vk_queue: temp allocation deallocate async thread WAIT "
               << "semaphore " << semaphore << " wait value " << wait_value
@@ -546,8 +548,8 @@ void vk_queue::retire_finished_cmd_bufs() {
   // Cleanups objects for commands which have already completed.
   //
   // Ordered map, so all finished command-buffers are at the front. Erasing
-  // an entry also releases the profiling query pools it kept alive.
-  const uint64_t counter = _semaphore.getCounterValue();
+  // an entry releases its profiling query pools and waited-on semaphores.
+  const uint64_t counter = _semaphore->getCounterValue();
   auto it = _executing_cmd_bufs.begin();
   while (it != _executing_cmd_bufs.end() && it->first <= counter) {
     it->second.cmd_buf.reset({});
@@ -572,13 +574,14 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   }
 
   HIPSYCL_DEBUG_INFO << "vk_queue: submit command-buffer with "
-                     << "semaphore " << *_semaphore << " wait value "
+                     << "semaphore " << get_semaphore() << " wait value "
                      << wait_value << " & signal value " << signal_value
                      << std::endl;
 
-  std::vector<vk::Semaphore> semaphores{_semaphore};
+  std::vector<vk::Semaphore> semaphores{get_semaphore()};
   std::vector<uint64_t> wait_values{wait_value};
-  for (const sycl::ext::acpp::vk_event_native_handle &dep : _wait_deps) {
+  for (const auto &event : _wait_deps) {
+    const auto dep = event->get_native_event_handle();
     const vk::Semaphore external_semaphore{dep.semaphore};
     semaphores.push_back(external_semaphore);
     wait_values.push_back(dep.value);
@@ -603,12 +606,10 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   _dev_ctx->get_queue().submit(submit_info_chain.get<vk::SubmitInfo>(),
                                nullptr);
   // Track the command-buffer and signal val as executing
-  _executing_cmd_bufs.insert(
-      {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
+  _executing_cmd_bufs.emplace(
+      signal_value, vk_executing_cmd_buf{cmd_buf, _profiling,
+                                         std::exchange(_wait_deps, {})});
   retire_finished_cmd_bufs();
-
-  // Wipe event deps from other queues as we have now respected these
-  _wait_deps.clear();
 }
 
 result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
@@ -618,15 +619,28 @@ result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
   return op.get_launcher().invoke(backend_id::vk, this, cap, node.get());
 }
 
+void vk_queue::submit_empty_command_buffer() {
+  vk::CommandBuffer cmd_buf = begin_command_buffer();
+  end_command_buffer(cmd_buf);
+  submit_command_buffer(cmd_buf);
+}
+
 result vk_queue::submit_prefetch(prefetch_operation &op,
                                  const dag_node_ptr &node) {
   profile_if_enabled(op, node);
-  vk::CommandBuffer cmd_buf = begin_command_buffer();
-  // Empty command buffer, ignore perf hint as no-op
-  end_command_buffer(cmd_buf);
+  submit_empty_command_buffer();
+  return make_success();
+}
 
-  submit_command_buffer(cmd_buf);
-
+result vk_queue::submit_noop() {
+  // Advance the local timeline before any subsequent event or host staging
+  // operation can observe it, even though there is no device work to record.
+  if (!_wait_deps.empty()) {
+    // This no-op has no DAG node to profile. Don't reuse the previous
+    // submission's timestamp queries for the empty command buffer.
+    _profiling.reset();
+    submit_empty_command_buffer();
+  }
   return make_success();
 }
 
@@ -636,14 +650,6 @@ result vk_queue::submit_memset(memset_operation &op, const dag_node_ptr &node) {
   const auto ptr = reinterpret_cast<vk::DeviceAddress>(op.get_pointer());
 
   profile_if_enabled(op, node);
-
-  if (size == 0) {
-    // Preserve dependencies without issuing a zero-sized Vulkan fill or copy.
-    vk::CommandBuffer cmd_buf = begin_command_buffer();
-    end_command_buffer(cmd_buf);
-    submit_command_buffer(cmd_buf);
-    return make_success();
-  }
 
   vk_allocator *allocator = _dev_ctx->get_allocator();
   vk_alloc_info *ptr_alloc = allocator->find_user_alloc(ptr);
@@ -750,7 +756,7 @@ result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
   // Events of other queues, and events imported from a timeline semaphore of
   // the application, describe a timeline value the device can wait on. Other
   // events, e.g. coarse grained ones, are waited for on the host instead.
-  auto *vk_evt = dynamic_cast<vk_native_event_provider *>(evt.get());
+  auto vk_evt = std::dynamic_pointer_cast<vk_native_event_provider>(evt);
   if (!vk_evt) {
     return submit_external_wait_for(node);
   }
@@ -762,7 +768,7 @@ result vk_queue::submit_queue_wait_for(const dag_node_ptr &node) {
     return submit_external_wait_for(node);
   }
 
-  _wait_deps.push_back(handle);
+  _wait_deps.push_back(std::move(vk_evt));
   return make_success();
 }
 
@@ -811,7 +817,7 @@ result vk_queue::submit_external_wait_for(const dag_node_ptr &node) {
 }
 
 result vk_queue::query_status(inorder_queue_status &status) {
-  const uint64_t counter = _semaphore.getCounterValue();
+  const uint64_t counter = _semaphore->getCounterValue();
   status = inorder_queue_status{counter >= _timeline_value};
   return make_success();
 }
@@ -971,7 +977,7 @@ result vk_queue::submit_sscp_kernel_from_code_object(
 
   submit_command_buffer(cmd_buf);
 
-  kernel_descriptors.set_completion_val(_semaphore, _timeline_value);
+  kernel_descriptors.set_completion_val(get_semaphore(), _timeline_value);
   on_kernel_launch_complete(kernel_name, obj);
 
   return make_success();

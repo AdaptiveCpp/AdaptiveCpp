@@ -738,6 +738,17 @@ ACPP_PCUDA_API pcudaError_t pcudaMemsetAsync(void *ptr, int value, size_t count,
   if(!queue)
     return pcudaErrorNoDevice;
 
+  // Like sycl::handler::memset(), preserve dependencies without issuing a
+  // zero-byte fill, which is not supported by all backends.
+  if(count == 0) {
+    auto err = queue->submit_noop();
+    if(!err.is_success()) {
+      register_pcuda_error(err, pcudaErrorUnknown);
+      return pcudaErrorUnknown;
+    }
+    return pcudaSuccess;
+  }
+
   memset_operation op{ptr, static_cast<unsigned char>(value), count};
   auto err = queue->submit_memset(op, nullptr);
 

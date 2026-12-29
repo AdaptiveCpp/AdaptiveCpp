@@ -9,22 +9,24 @@
  */
 // SPDX-License-Identifier: BSD-2-Clause
 #include "hipSYCL/runtime/vk/vk_event.hpp"
-#include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
-#include "hipSYCL/runtime/vk/vk_queue.hpp"
+#include "hipSYCL/runtime/error.hpp"
+#include <utility>
 
 namespace hipsycl {
 namespace rt {
 
-vk_node_event::vk_node_event(vk_queue *queue, uint64_t val)
-    : _queue{queue}, _signal_val(val) {}
+vk_node_event::vk_node_event(device_id device,
+                             std::shared_ptr<vk::raii::Semaphore> semaphore,
+                             uint64_t val)
+    : _device{device}, _semaphore{std::move(semaphore)}, _signal_val(val) {}
 
 bool vk_node_event::is_complete() const {
-  const uint64_t counter = _queue->get_semaphore_counter_value();
+  const uint64_t counter = _semaphore->getCounterValue();
   return counter >= _signal_val;
 }
 
 void vk_node_event::wait() {
-  vk::Semaphore semaphore = _queue->get_semaphore();
+  vk::Semaphore semaphore = get_event();
 
   HIPSYCL_DEBUG_INFO << "vk_event: semaphore " << semaphore << " wait on "
                      << _signal_val << std::endl;
@@ -33,8 +35,7 @@ void vk_node_event::wait() {
 
   vk::Result wait_ret_code;
   do {
-    wait_ret_code = _queue->get_dev_ctx()->get_device().waitSemaphores(
-        wait_info, UINT64_MAX);
+    wait_ret_code = _semaphore->getDevice().waitSemaphores(wait_info, UINT64_MAX);
   } while (vk::Result::eTimeout == wait_ret_code);
 
   if (wait_ret_code != vk::Result::eSuccess) {
@@ -45,10 +46,10 @@ void vk_node_event::wait() {
 }
 
 vk_node_event::backend_event_type vk_node_event::get_event() const {
-  return _queue->get_semaphore();
+  return **_semaphore;
 }
 
-device_id vk_node_event::get_device() const { return _queue->get_device(); }
+device_id vk_node_event::get_device() const { return _device; }
 
 vk_node_event::backend_event_type vk_node_event::request_backend_event() {
   return get_event();
@@ -59,8 +60,7 @@ uint64_t vk_node_event::get_signal_val() const { return _signal_val; }
 sycl::ext::acpp::vk_event_native_handle
 vk_node_event::get_native_event_handle() const {
   return sycl::ext::acpp::vk_event_native_handle{
-      _queue->get_semaphore(), _signal_val,
-      static_cast<VkDevice>(*_queue->get_dev_ctx()->get_device())};
+      get_event(), _signal_val, static_cast<VkDevice>(_semaphore->getDevice())};
 }
 
 vk_imported_node_event::vk_imported_node_event(

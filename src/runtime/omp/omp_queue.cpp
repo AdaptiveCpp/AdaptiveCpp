@@ -69,7 +69,8 @@ std::size_t pick_default_group_size(std::size_t problem_size_in_largest_dim) {
       std::min(std::max<std::size_t>(
                    problem_size_in_largest_dim / (max_threads * divisor), 16),
                std::min<std::size_t>(problem_size_in_largest_dim, 1024));
-  return z;
+  // At least 1: callers divide by it, also for an empty problem
+  return std::max<std::size_t>(z, 1);
 }
 
 bool is_contigous(id<3> offset, range<3> r, range<3> allocation_shape) {

@@ -475,6 +475,18 @@ BOOST_AUTO_TEST_CASE(memcpy) {
     sycl::free(mem, ooo_q);
     sycl::free(mem2, ooo_q);
   }
+  // zero-byte memcpy
+  {
+    int *device_mem = sycl::malloc_device<int>(test_size, q);
+    std::vector<int> host_data = initial_data;
+    q.memcpy(device_mem, host_data.data(), 0);
+    q.memcpy(host_data.data(), device_mem, 0);
+    q.wait();
+
+    BOOST_TEST(host_data == initial_data);
+
+    sycl::free(device_mem, q);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(usm_fill) {

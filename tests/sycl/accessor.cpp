@@ -137,6 +137,165 @@ BOOST_AUTO_TEST_CASE(local_accessor_of_arrays) {
     BOOST_TEST(result[i] == static_cast<float>(size - i));
 }
 
+// The value v was given by detail::initialize_type(), from its last element
+template<class T>
+int get_initial_value(const T& v) {
+  if constexpr(detail::is_sycl_vec_v<T>) {
+    constexpr int last = static_cast<int>(T::size()) - 1;
+    return static_cast<int>(v[last]) - last;
+  } else {
+    return static_cast<int>(v);
+  }
+}
+
+// The Metal backend does not compile kernels with a null local pointer, see
+// https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2419
+bool metal_lacks_null_local_pointers() {
+  return sycl::queue{}.get_device().get_backend() == sycl::backend::metal;
+}
+
+// body(first, second, lid) runs in a group of 64 work-items, once lid is stored
+// in first[lid] and 63 - lid in second[lid]
+template<class T, class Body, class Expected>
+void test_local_accessor_pointers(Body body, Expected expected) {
+  constexpr int size = 64;
+
+  sycl::queue queue;
+  std::vector<int> result(size);
+  {
+    sycl::buffer<int, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<T, 1> first{size, cgh};
+      sycl::local_accessor<T, 1> second{size, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const int lid = static_cast<int>(item.get_local_id(0));
+          first[lid] = detail::initialize_type<T>(lid);
+          second[lid] = detail::initialize_type<T>(size - 1 - lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = body(&first[0], &second[0], lid);
+        });
+    });
+  }
+
+  for(int i = 0; i < size; ++i)
+    BOOST_TEST(result[i] == expected(i));
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_loop, T, local_accessor_types) {
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      int sum = 0;
+      for(const T *p = first, *end = first + lid; p != end; ++p)
+        sum += get_initial_value(*p);
+      for(const T *p = second + lid; p > second;)
+        sum -= get_initial_value(*--p);
+      return sum;
+    },
+    [](int lid) { return lid * (lid - 1) - 63 * lid; });
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_find, T, local_accessor_types) {
+  if(metal_lacks_null_local_pointers())
+    return;
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      const T *found = nullptr;
+      for(const T *p = second; p != second + lid; ++p)
+        if(get_initial_value(*p) == lid)
+          found = p;
+      return found ? static_cast<int>(found - second) : -1;
+    },
+    [](int lid) { return lid > 31 ? 63 - lid : -1; });
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_select, T, local_accessor_types) {
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      const T *p = lid % 2 ? first : second;
+      return get_initial_value(p[lid]);
+    },
+    [](int lid) { return lid % 2 ? lid : 63 - lid; });
+}
+
+template<class T>
+using local_atomic_ref = sycl::atomic_ref<T, sycl::memory_order::relaxed,
+  sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_select_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int* second, int lid) {
+      int *p = lid % 2 ? first : second;
+      const int old = local_atomic_ref<int>{p[lid]}.fetch_add(100);
+      return old + p[lid];
+    },
+    [](int lid) { return 2 * (lid % 2 ? lid : 63 - lid) + 100; });
+}
+
+// The pointer comes out of a loop that chooses it with a select
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_search_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int *p = std::lower_bound(first, first + 64, lid);
+      return local_atomic_ref<int>{*p}.load();
+    },
+    [](int lid) { return lid; });
+}
+
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_find_atomic) {
+  if(metal_lacks_null_local_pointers())
+    return;
+  test_local_accessor_pointers<int>(
+    [](int* first, int* second, int lid) {
+      int *found = first;
+      for(int *p = first; p != first + lid; ++p)
+        if(*p == lid / 2)
+          found = p;
+      int *p = lid % 3 ? found : second + lid;
+      return local_atomic_ref<int>{*p}.load();
+    },
+    [](int lid) { return lid % 3 ? lid / 2 : 63 - lid; });
+}
+
+// The offset in bytes is an int, which is extended to the size of a pointer
+BOOST_AUTO_TEST_CASE(local_accessor_byte_offset_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int offset = 0;
+      for(int i = 0; i < lid; ++i)
+        offset = i % 3 ? offset + static_cast<int>(sizeof(int)) : offset;
+      char *p = reinterpret_cast<char*>(first) + offset;
+      return local_atomic_ref<int>{*reinterpret_cast<int*>(p)}.load();
+    },
+    [](int lid) { return lid - (lid + 2) / 3; });
+}
+
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_null) {
+  if(metal_lacks_null_local_pointers())
+    return;
+  test_local_accessor_pointers<int>(
+    [](int* first, int* second, int lid) {
+      int *p = lid % 3 == 0 ? nullptr : (lid % 3 == 1 ? first : second);
+      return p == nullptr ? -1 : p[lid];
+    },
+    [](int lid) { return lid % 3 == 0 ? -1 : (lid % 3 == 1 ? lid : 63 - lid); });
+}
+
+// The index in shorts is only known to be even through a loop and a select
+BOOST_AUTO_TEST_CASE(local_accessor_scaled_offset_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int index = 0;
+      for(int i = 0; i < lid; ++i)
+        index = i % 5 ? index + 2 : 0;
+      short *p = reinterpret_cast<short*>(first) + index;
+      return local_atomic_ref<int>{*reinterpret_cast<int*>(p)}.load();
+    },
+    [](int lid) { return lid ? (lid - 1) % 5 : 0; });
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 

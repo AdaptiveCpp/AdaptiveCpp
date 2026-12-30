@@ -71,6 +71,45 @@ run at the *Optimize Flavoured IR* stage of the pipeline.
 A major challenge in the implementation is making this part of the compilation
 flow less brittle so users can reliably run their kernels.
 
+### RemoveUnusedIntrinsicsPass
+
+`clspv` ignores LLVM freeze, assume, and lifetime intrinsics. Remove them early
+in the pipeline to make the IR cleaner.
+
+### LocalPointersToOffsetsPass
+
+Local accessors are slices of one global array, and local memory has no address
+in Vulkan. `clspv`
+[generates invalid SPIR-V](https://github.com/google/clspv/issues/1779) for
+pointers into that array which are chosen at run time, or whose address is
+observed. For example, a loop that
+compares its pointer with the start of the first local accessor never finishes
+([AdaptiveCpp issue #2395](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2395)),
+and a `select` between two local accessors does not compile
+([AdaptiveCpp issue #2396](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2396)).
+
+This pass computes byte offsets into the array instead of pointers in `phi`,
+`select`, `icmp` and `ptrtoint` instructions:
+
+```llvm
+%p = phi ptr addrspace(3) [ @array, %entry ], [ %p.next, %loop ]
+```
+
+becomes
+
+```llvm
+%o = phi i64 [ 0, %entry ], [ %o.next, %loop ]
+%p = getelementptr i8, ptr addrspace(3) @array, i64 %o
+```
+
+A pointer that may be null is null again where it escapes, e.g. where it is
+stored. `FoldChainedGEPsPass` later turns the byte offsets into element indices.
+
+Still not supported: arrays of local pointers
+([AdaptiveCpp issue #2413](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2413)),
+and local pointers converted to an integer and back
+([AdaptiveCpp issue #2414](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2414)).
+
 ### InferAddressSpacesPass
 
 The LLVM
@@ -78,12 +117,8 @@ The LLVM
 pass is run with address space `0` as the generic (flat) address space. It
 rewrites the users of generic pointers that are derived from address space
 qualified pointers, e.g. the kernel arguments, to use the concrete address
-space.
-
-### RemoveUnusedIntrinsicsPass
-
-`clspv` ignores LLVM freeze, assume, and lifetime intrinsics. Remove them early
-in the pipeline to make the IR cleaner.
+space. It runs after `LocalPointersToOffsetsPass`, as it cannot infer the address
+space of a `phi` or `select` of constants, but it can once they are offsets.
 
 ## MemsetLoweringPass
 

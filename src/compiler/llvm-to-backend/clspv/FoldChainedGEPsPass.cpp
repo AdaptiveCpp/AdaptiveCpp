@@ -33,7 +33,9 @@
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
 
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/IRBuilder.h>
@@ -41,11 +43,58 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/Transforms/Utils/Local.h>
 
 namespace hipsycl {
 namespace compiler {
 
 namespace {
+
+constexpr unsigned LocalAddrSpace = 3;
+
+// With the bits, so that what is assumed for few of them does not prove more
+using VisitedValues =
+    llvm::SmallSet<std::pair<const llvm::Value *, unsigned>, 8>;
+
+/// Whether V is a multiple of 2^Bits, assuming it for the values in Visited.
+/// Unlike computeKnownBits(), this follows a phi through selects and adds.
+static bool isMultiple(const llvm::Value *V, unsigned Bits,
+                       const llvm::DataLayout &DL, VisitedValues &Visited) {
+  if (!Visited.insert({V, Bits}).second ||
+      llvm::computeKnownBits(V, DL).countMinTrailingZeros() >= Bits)
+    return true;
+  auto Check = [&](const llvm::Value *Op) {
+    return isMultiple(Op, Bits, DL, Visited);
+  };
+  if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(V))
+    return llvm::all_of(Phi->incoming_values(), Check);
+  if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(V))
+    return Check(Select->getTrueValue()) && Check(Select->getFalseValue());
+  if (llvm::isa<llvm::SExtInst, llvm::ZExtInst, llvm::TruncInst>(V))
+    return Check(llvm::cast<llvm::CastInst>(V)->getOperand(0));
+  auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V);
+  if (Op && Op->getOpcode() == llvm::Instruction::Add)
+    return Check(Op->getOperand(0)) && Check(Op->getOperand(1));
+  if (Op && Op->getOpcode() == llvm::Instruction::Mul) {
+    // A constant scale is on the right, and provides its own trailing zeros
+    if (auto *Scale = llvm::dyn_cast<llvm::ConstantInt>(Op->getOperand(1)))
+      Bits -= std::min(Bits, Scale->getValue().countr_zero());
+    return isMultiple(Op->getOperand(0), Bits, DL, Visited);
+  }
+  return false;
+}
+
+/// Whether Offset, that GEP adds to an aligned pointer, is a multiple of Bytes.
+static bool isAligned(llvm::GetElementPtrInst *GEP, const llvm::Value *Offset,
+                      uint64_t Bytes, const llvm::DataLayout &DL) {
+  VisitedValues Visited;
+  if (isMultiple(Offset, llvm::Log2_64(Bytes), DL, Visited))
+    return true;
+  return !GEP->use_empty() && llvm::all_of(GEP->users(), [&](auto *U) {
+    return llvm::getLoadStorePointerOperand(U) == GEP &&
+           llvm::getLoadStoreAlignment(U).value() >= Bytes;
+  });
+}
 
 /// Try to fold a two-level GEP chain:
 ///   outer = getelementptr i8, ptr inner, i64 C   (C = constant byte offset)
@@ -135,7 +184,6 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
 /// array's, clspv drops indices from such chains, e.g. for float.
 static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
                                              const llvm::DataLayout &DL) {
-  constexpr unsigned LocalAddrSpace = 3;
   if (GEP->getPointerAddressSpace() != LocalAddrSpace ||
       GEP->getType()->isVectorTy())
     return nullptr;
@@ -176,21 +224,31 @@ static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
     }
   }
 
-  if (Offset.srem(ElemBytes) != 0)
-    return nullptr;
-  for (auto &[V, Scale] : Scales)
-    if (Scale.srem(ElemBytes) != 0)
-      return nullptr;
-
   llvm::IRBuilder<> Builder(GEP);
-  auto Const = [&](const llvm::APInt &Bytes) {
-    return llvm::ConstantInt::getSigned(IdxTy, Bytes.getSExtValue() / ElemBytes);
+  auto Const = [&](int64_t X) {
+    return llvm::ConstantInt::getSigned(IdxTy, X);
   };
-  llvm::Value *Index = Const(Offset);
+  llvm::Value *Index = Const(0);
+  llvm::Value *Bytes = Const(0); // sum of what is not in whole elements
+  auto Add = [&](llvm::Value *V, int64_t Scale) {
+    llvm::Value *&Sum = Scale % ElemBytes == 0 ? Index : Bytes;
+    if (Scale % ElemBytes == 0)
+      Scale /= ElemBytes;
+    Sum = Builder.CreateAdd(Sum, Builder.CreateMul(V, Const(Scale)));
+  };
+  Add(Const(1), Offset.getSExtValue());
   for (auto &[V, Scale] : Scales)
+    Add(Builder.CreateSExtOrTrunc(V, IdxTy), Scale.getSExtValue());
+  if (Bytes != Const(0)) {
+    if (!llvm::isPowerOf2_64(ElemBytes) ||
+        !isAligned(GEP, Bytes, ElemBytes, DL)) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(Index);
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(Bytes);
+      return nullptr;
+    }
     Index = Builder.CreateAdd(
-        Index,
-        Builder.CreateMul(Builder.CreateSExtOrTrunc(V, IdxTy), Const(Scale)));
+        Index, Builder.CreateAShr(Bytes, llvm::Log2_64(ElemBytes)));
+  }
   return Builder.CreateGEP(ElemTy, Array, {Index}, GEP->getName());
 }
 

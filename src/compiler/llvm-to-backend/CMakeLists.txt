@@ -435,6 +435,7 @@ if(WITH_SSCP_COMPILER)
       clspv/AddrSpaceCastRemovalPass.cpp
       clspv/FoldChainedGEPsPass.cpp
       clspv/LegalizeIntWidthsPass.cpp
+      clspv/LocalPointersToOffsetsPass.cpp
       clspv/RemoveUnusedIntrinsicsPass.cpp
       clspv/MemsetLoweringPass.cpp
       clspv/ConstantAddrSpacePass.cpp

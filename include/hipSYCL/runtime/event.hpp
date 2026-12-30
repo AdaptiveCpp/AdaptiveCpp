@@ -23,6 +23,9 @@ public:
   virtual bool is_complete() const = 0;
   virtual void wait() = 0;
   virtual ~dag_node_event() {}
+
+  // Pin a queue-wide event to the current submission point before a deferred wait.
+  virtual bool ensure_fine_grained_event() { return true; }
 }; 
 
 }

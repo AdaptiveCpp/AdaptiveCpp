@@ -119,6 +119,14 @@ void inorder_executor::submit_directly(const dag_node_ptr& node, operation *op,
         HIPSYCL_DEBUG_INFO
             << " --> Synchronizes with external node: " << req
             << std::endl;
+        // A deferred host wait must not include later producer work that
+        // may itself depend on this submission.
+        auto evt = req->get_event();
+        if(!evt || !evt->ensure_fine_grained_event()) {
+          // insert_event() already registered the backend error.
+          node->cancel();
+          return;
+        }
         res = _q->submit_external_wait_for(req);
       } else {
         if (req->get_assigned_execution_lane() == _q.get()) {

@@ -148,6 +148,12 @@ int get_initial_value(const T& v) {
   }
 }
 
+// The Metal backend does not compile kernels with a null local pointer, see
+// https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2419
+bool metal_lacks_null_local_pointers() {
+  return sycl::queue{}.get_device().get_backend() == sycl::backend::metal;
+}
+
 // body(first, second, lid) runs in a group of 64 work-items, once lid is stored
 // in first[lid] and 63 - lid in second[lid]
 template<class T, class Body, class Expected>
@@ -192,6 +198,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_loop, T, local_accessor_typ
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_find, T, local_accessor_types) {
+  if(metal_lacks_null_local_pointers())
+    return;
   test_local_accessor_pointers<T>(
     [](const T* first, const T* second, int lid) {
       const T *found = nullptr;
@@ -237,6 +245,8 @@ BOOST_AUTO_TEST_CASE(local_accessor_pointer_search_atomic) {
 }
 
 BOOST_AUTO_TEST_CASE(local_accessor_pointer_find_atomic) {
+  if(metal_lacks_null_local_pointers())
+    return;
   test_local_accessor_pointers<int>(
     [](int* first, int* second, int lid) {
       int *found = first;
@@ -263,6 +273,8 @@ BOOST_AUTO_TEST_CASE(local_accessor_byte_offset_atomic) {
 }
 
 BOOST_AUTO_TEST_CASE(local_accessor_pointer_null) {
+  if(metal_lacks_null_local_pointers())
+    return;
   test_local_accessor_pointers<int>(
     [](int* first, int* second, int lid) {
       int *p = lid % 3 == 0 ? nullptr : (lid % 3 == 1 ? first : second);

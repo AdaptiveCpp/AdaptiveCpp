@@ -17,6 +17,7 @@
 #include "info.hpp"
 #include "../types.hpp"
 #include "../aspect.hpp"
+#include "../libkernel/memory.hpp"
 
 namespace hipsycl {
 namespace sycl {
@@ -172,6 +173,11 @@ namespace device {
   HIPSYCL_DEFINE_INFO_DESCRIPTOR(partition_type_property, partition_property);
   HIPSYCL_DEFINE_INFO_DESCRIPTOR(partition_type_affinity_domain, partition_affinity_domain);
   HIPSYCL_DEFINE_INFO_DESCRIPTOR(reference_count, detail::u_int);
+
+  HIPSYCL_DEFINE_INFO_DESCRIPTOR(atomic_memory_order_capabilities, std::vector<memory_order>);
+  HIPSYCL_DEFINE_INFO_DESCRIPTOR(atomic_fence_order_capabilities, std::vector<memory_order>);
+  HIPSYCL_DEFINE_INFO_DESCRIPTOR(atomic_memory_scope_capabilities, std::vector<memory_scope>);
+  HIPSYCL_DEFINE_INFO_DESCRIPTOR(atomic_fence_scope_capabilities, std::vector<memory_scope>);
 
   HIPSYCL_DEFINE_INFO_DESCRIPTOR(AdaptiveCpp_free_memory, size_t);
 

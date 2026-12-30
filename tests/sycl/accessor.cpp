@@ -262,6 +262,19 @@ BOOST_AUTO_TEST_CASE(local_accessor_byte_offset_atomic) {
     [](int lid) { return lid - (lid + 2) / 3; });
 }
 
+// The index in shorts is only known to be even through a loop and a select
+BOOST_AUTO_TEST_CASE(local_accessor_scaled_offset_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int index = 0;
+      for(int i = 0; i < lid; ++i)
+        index = i % 5 ? index + 2 : 0;
+      short *p = reinterpret_cast<short*>(first) + index;
+      return local_atomic_ref<int>{*reinterpret_cast<int*>(p)}.load();
+    },
+    [](int lid) { return lid ? (lid - 1) % 5 : 0; });
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 

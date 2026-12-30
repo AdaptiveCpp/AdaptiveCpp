@@ -33,7 +33,7 @@
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
 
 #include <llvm/ADT/MapVector.h>
-#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
@@ -52,12 +52,15 @@ namespace {
 
 constexpr unsigned LocalAddrSpace = 3;
 
+// With the bits, so that what is assumed for few of them does not prove more
+using VisitedValues =
+    llvm::SmallSet<std::pair<const llvm::Value *, unsigned>, 8>;
+
 /// Whether V is a multiple of 2^Bits, assuming it for the values in Visited.
 /// Unlike computeKnownBits(), this follows a phi through selects and adds.
 static bool isMultiple(const llvm::Value *V, unsigned Bits,
-                       const llvm::DataLayout &DL,
-                       llvm::SmallPtrSetImpl<const llvm::Value *> &Visited) {
-  if (!Visited.insert(V).second ||
+                       const llvm::DataLayout &DL, VisitedValues &Visited) {
+  if (!Visited.insert({V, Bits}).second ||
       llvm::computeKnownBits(V, DL).countMinTrailingZeros() >= Bits)
     return true;
   auto Check = [&](const llvm::Value *Op) {
@@ -72,15 +75,19 @@ static bool isMultiple(const llvm::Value *V, unsigned Bits,
   auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V);
   if (Op && Op->getOpcode() == llvm::Instruction::Add)
     return Check(Op->getOperand(0)) && Check(Op->getOperand(1));
-  if (Op && Op->getOpcode() == llvm::Instruction::Mul)
-    return Check(Op->getOperand(0)); // the scale is on the right
+  if (Op && Op->getOpcode() == llvm::Instruction::Mul) {
+    // A constant scale is on the right, and provides its own trailing zeros
+    if (auto *Scale = llvm::dyn_cast<llvm::ConstantInt>(Op->getOperand(1)))
+      Bits -= std::min(Bits, Scale->getValue().countr_zero());
+    return isMultiple(Op->getOperand(0), Bits, DL, Visited);
+  }
   return false;
 }
 
 /// Whether Offset, that GEP adds to an aligned pointer, is a multiple of Bytes.
 static bool isAligned(llvm::GetElementPtrInst *GEP, const llvm::Value *Offset,
                       uint64_t Bytes, const llvm::DataLayout &DL) {
-  llvm::SmallPtrSet<const llvm::Value *, 8> Visited;
+  VisitedValues Visited;
   if (isMultiple(Offset, llvm::Log2_64(Bytes), DL, Visited))
     return true;
   return !GEP->use_empty() && llvm::all_of(GEP->users(), [&](auto *U) {

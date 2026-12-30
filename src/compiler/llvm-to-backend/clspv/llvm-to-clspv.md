@@ -71,15 +71,6 @@ run at the *Optimize Flavoured IR* stage of the pipeline.
 A major challenge in the implementation is making this part of the compilation
 flow less brittle so users can reliably run their kernels.
 
-### InferAddressSpacesPass
-
-The LLVM
-[InferAddressSpaces](https://llvm.org/doxygen/InferAddressSpaces_8cpp_source.html)
-pass is run with address space `0` as the generic (flat) address space. It
-rewrites the users of generic pointers that are derived from address space
-qualified pointers, e.g. the kernel arguments, to use the concrete address
-space.
-
 ### RemoveUnusedIntrinsicsPass
 
 `clspv` ignores LLVM freeze, assume, and lifetime intrinsics. Remove them early
@@ -111,14 +102,22 @@ becomes
 %p = getelementptr i8, ptr addrspace(3) @array, i64 %o
 ```
 
-`InferAddressSpacesPass` runs again afterwards. It cannot infer the address space
-of a `phi` or `select` of constants, but it can once they are offsets.
-`FoldChainedGEPsPass` then turns the byte offsets into element indices.
+`FoldChainedGEPsPass` later turns the byte offsets into element indices.
 
 Still not supported: arrays of local pointers
 ([AdaptiveCpp issue #2413](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2413)),
 and local pointers converted to an integer and back
 ([AdaptiveCpp issue #2414](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2414)).
+
+### InferAddressSpacesPass
+
+The LLVM
+[InferAddressSpaces](https://llvm.org/doxygen/InferAddressSpaces_8cpp_source.html)
+pass is run with address space `0` as the generic (flat) address space. It
+rewrites the users of generic pointers that are derived from address space
+qualified pointers, e.g. the kernel arguments, to use the concrete address
+space. It runs after `LocalPointersToOffsetsPass`, as it cannot infer the address
+space of a `phi` or `select` of constants, but it can once they are offsets.
 
 ## MemsetLoweringPass
 

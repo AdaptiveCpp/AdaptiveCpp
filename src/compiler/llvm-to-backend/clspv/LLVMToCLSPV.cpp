@@ -404,12 +404,9 @@ bool LLVMToCLSPVTranslator::optimizeFlavoredIR(llvm::Module &M,
   // Transformation passes to make the LLVM-IR consumable by clspv
   llvm::ModulePassManager MPM;
   MPM.addPass(
-      llvm::createModuleToFunctionPassAdaptor(llvm::InferAddressSpacesPass(0)));
-  MPM.addPass(
       llvm::createModuleToFunctionPassAdaptor(RemoveUnusedIntrinsicsPass()));
   MPM.addPass(
       llvm::createModuleToFunctionPassAdaptor(LocalPointersToOffsetsPass()));
-  // The offsets give local pointers that the first run could not infer
   MPM.addPass(
       llvm::createModuleToFunctionPassAdaptor(llvm::InferAddressSpacesPass(0)));
   MPM.addPass(llvm::createModuleToFunctionPassAdaptor(MemsetLoweringPass()));

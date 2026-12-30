@@ -54,8 +54,11 @@ public:
       }
 
     llvm::SmallVector<llvm::WeakTrackingVH, 16> Dead;
+    // New pointers that stand for null for some values of their offset
+    llvm::SmallVector<std::pair<llvm::Value *, llvm::Value *>, 4> Nullable;
     for (auto *I : Work) {
-      llvm::GlobalVariable *Array = findArray(I);
+      bool HasNull = false;
+      llvm::GlobalVariable *Array = findArray(I, &HasNull);
       if (!Array)
         continue;
       llvm::IRBuilder<> Builder(I);
@@ -76,6 +79,8 @@ public:
         New = Builder.CreateAddrSpaceCast(
             Builder.CreateGEP(Builder.getInt8Ty(), Array, {Offset}),
             I->getType());
+        if (HasNull)
+          Nullable.push_back({New, Offset});
       }
       Replacements.push_back({I, New});
     }
@@ -92,6 +97,9 @@ public:
       Old->dropAllReferences();
     for (auto &[Old, New] : Replacements)
       Old->eraseFromParent();
+    // Only now that the uses by the replaced instructions are gone
+    for (auto &[Pointer, Offset] : Nullable)
+      restoreNull(Pointer, Offset);
     llvm::RecursivelyDeleteTriviallyDeadInstructionsPermissive(Dead);
     return Changed || !Replacements.empty();
   }
@@ -104,6 +112,42 @@ private:
 
   static bool isNull(const llvm::Value *V) {
     return llvm::isa<llvm::ConstantPointerNull>(V->stripPointerCasts());
+  }
+
+  /// Whether U lets the pointer be observed by code that is not rewritten here.
+  /// Builtins only access it, and must not get a select of pointers.
+  static bool isEscape(const llvm::Use &U) {
+    auto *User = U.getUser();
+    if (llvm::isa<llvm::StoreInst>(User))
+      return U.getOperandNo() == 0;
+    if (auto *Call = llvm::dyn_cast<llvm::CallBase>(User)) {
+      auto *Callee = Call->getCalledFunction();
+      return !Callee || !Callee->isDeclaration();
+    }
+    return llvm::isa<llvm::ReturnInst, llvm::InsertValueInst,
+                     llvm::InsertElementInst>(User);
+  }
+
+  /// Where Pointer escapes, gives null again for the offset that stands for it.
+  static void restoreNull(llvm::Value *Pointer, llvm::Value *Offset) {
+    llvm::SmallVector<llvm::Use *, 4> Escapes;
+    for (auto &U : Pointer->uses())
+      if (isEscape(U))
+        Escapes.push_back(&U);
+    for (auto *U : Escapes) {
+      llvm::IRBuilder<> Builder(llvm::cast<llvm::Instruction>(U->getUser()));
+      llvm::Value *IsNull = Builder.CreateICmpEQ(
+          Offset,
+          llvm::ConstantInt::getSigned(Offset->getType(), -ArrayAddress));
+      // In the local address space: the casts are removed later
+      llvm::Value *Local = getCastOperand(Pointer);
+      if (!Local)
+        Local = Pointer;
+      U->set(Builder.CreateAddrSpaceCast(
+          Builder.CreateSelect(
+              IsNull, llvm::Constant::getNullValue(Local->getType()), Local),
+          Pointer->getType()));
+    }
   }
 
   /// Computes the ptrtoint of local pointers in the constant expression C.
@@ -123,8 +167,9 @@ private:
   }
 
   /// The array that every pointer I is computed from points into, or nullptr
-  /// if there is not exactly one.
-  static llvm::GlobalVariable *findArray(llvm::User *I) {
+  /// if there is not exactly one. Sets HasNull if one of them can be null.
+  static llvm::GlobalVariable *findArray(llvm::User *I,
+                                         bool *HasNull = nullptr) {
     llvm::GlobalVariable *Array = nullptr;
     llvm::SmallPtrSet<llvm::Value *, 8> Visited;
     llvm::SmallVector<llvm::Value *, 8> Pointers;
@@ -134,8 +179,12 @@ private:
       Pointers.append(I->op_begin(), I->op_end());
     while (!Pointers.empty()) {
       llvm::Value *V = Pointers.pop_back_val();
-      if (!Visited.insert(V).second || isNull(V) ||
-          llvm::isa<llvm::UndefValue>(V))
+      if (isNull(V)) {
+        if (HasNull)
+          *HasNull = true;
+        continue;
+      }
+      if (!Visited.insert(V).second || llvm::isa<llvm::UndefValue>(V))
         continue;
       if (!V->getType()->isPointerTy()) // e.g. a vector of pointers
         return nullptr;

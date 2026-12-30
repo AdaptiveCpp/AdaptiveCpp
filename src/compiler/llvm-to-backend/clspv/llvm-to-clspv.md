@@ -102,7 +102,8 @@ becomes
 %p = getelementptr i8, ptr addrspace(3) @array, i64 %o
 ```
 
-`FoldChainedGEPsPass` later turns the byte offsets into element indices.
+A pointer that may be null is null again where it escapes, e.g. where it is
+stored. `FoldChainedGEPsPass` later turns the byte offsets into element indices.
 
 Still not supported: arrays of local pointers
 ([AdaptiveCpp issue #2413](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2413)),

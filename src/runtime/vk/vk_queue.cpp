@@ -62,6 +62,9 @@ vk_queue::vk_queue(vk_hardware_manager *hw_manager, std::size_t device_index)
       static_cast<vk_hardware_context *>(hw_manager->get_device(device_index));
   auto &device = _dev_ctx->get_device();
 
+  _native_handle = sycl::ext::acpp::vk_queue_native_handle{
+      *_dev_ctx->get_queue(), _dev_ctx->get_queue_index(), *device};
+
   _dev_has_khr_calibrated_timestamps = _dev_ctx->are_extensions_enabled(
       vk_device_extensions::khr_calibrated_timestamps);
 
@@ -556,23 +559,38 @@ void vk_queue::retire_finished_cmd_bufs() {
   }
 }
 
-void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
-  // Set new timeline semaphore values
-  const uint64_t wait_value = _timeline_value;
-  const uint64_t signal_value = ++_timeline_value;
-
+void vk_queue::set_profiling_wait_value(uint64_t value) {
   if (_profiling) {
     // Only let a user read the timestamps after the signal semaphore has fired
     if (_profiling->start_time) {
-      _profiling->start_time->set_semaphore_wait_val(signal_value);
+      _profiling->start_time->set_semaphore_wait_val(value);
     }
     if (_profiling->finish_time) {
-      _profiling->finish_time->set_semaphore_wait_val(signal_value);
+      _profiling->finish_time->set_semaphore_wait_val(value);
     }
   }
+}
 
-  HIPSYCL_DEBUG_INFO << "vk_queue: submit command-buffer with "
-                     << "semaphore " << *_semaphore << " wait value "
+void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
+  const uint64_t signal_value = submit_batch(&cmd_buf);
+  // Only let a user read the timestamps after the signal semaphore has fired
+  set_profiling_wait_value(signal_value);
+  // Track the command-buffer and signal val as executing
+  _executing_cmd_bufs.insert(
+      {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
+  retire_finished_cmd_bufs();
+}
+
+// Submits a batch that waits on the previous timeline value and pending
+// dependencies on other queues, executes cmd_buf unless it is null, and
+// signals the next timeline value, which is returned.
+uint64_t vk_queue::submit_batch(const vk::CommandBuffer *cmd_buf) {
+  const uint64_t wait_value = _timeline_value;
+  const uint64_t signal_value = ++_timeline_value;
+
+  HIPSYCL_DEBUG_INFO << "vk_queue: submit "
+                     << (cmd_buf ? "command-buffer" : "empty batch")
+                     << " with semaphore " << *_semaphore << " wait value "
                      << wait_value << " & signal value " << signal_value
                      << std::endl;
 
@@ -595,27 +613,63 @@ void vk_queue::submit_command_buffer(vk::CommandBuffer &cmd_buf) {
   std::vector<vk::PipelineStageFlags> wait_stages(
       num_wait_semaphores, vk::PipelineStageFlagBits::eAllCommands);
   vk::SubmitInfo submit_info(num_wait_semaphores, semaphores.data(),
-                             wait_stages.data(), 1, &cmd_buf, 1,
+                             wait_stages.data(), cmd_buf ? 1u : 0u, cmd_buf, 1,
                              semaphores.data());
   vk::StructureChain<vk::SubmitInfo, vk::TimelineSemaphoreSubmitInfo>
       submit_info_chain(submit_info, timeline_info);
 
-  _dev_ctx->get_queue().submit(submit_info_chain.get<vk::SubmitInfo>(),
-                               nullptr);
-  // Track the command-buffer and signal val as executing
-  _executing_cmd_bufs.insert(
-      {signal_value, vk_executing_cmd_buf{cmd_buf, _profiling}});
-  retire_finished_cmd_bufs();
+  {
+    std::lock_guard<std::recursive_mutex> lock{_dev_ctx->get_queue_mutex()};
+    _dev_ctx->get_queue().submit(submit_info_chain.get<vk::SubmitInfo>(),
+                                 nullptr);
+  }
 
   // Wipe event deps from other queues as we have now respected these
   _wait_deps.clear();
+  return signal_value;
 }
 
 result vk_queue::submit_kernel(kernel_operation &op, const dag_node_ptr &node) {
   rt::backend_kernel_launch_capabilities cap;
   cap.provide_sscp_invoker(&_sscp_invoker);
   profile_if_enabled(op, node);
+  if (op.get_launcher().is_custom_operation()) {
+    return submit_custom_operation(op, node, cap);
+  }
   return op.get_launcher().invoke(backend_id::vk, this, cap, node.get());
+}
+
+result vk_queue::submit_custom_operation(
+    kernel_operation &op, const dag_node_ptr &node,
+    const rt::backend_kernel_launch_capabilities &cap) {
+  // Custom operations may submit their own work to the VK queue, so
+  // prevent the other SYCL queues of the device from submitting to it
+  // meanwhile.
+  std::lock_guard<std::recursive_mutex> lock{_dev_ctx->get_queue_mutex()};
+
+  // Enforces ordering on command dependencies
+  submit_batch(nullptr);
+
+  // Use host timestamps for profiling as we don't have visibility into the
+  // GPU task that the user sets
+  if (_profiling && _profiling->start_time) {
+    _profiling->start_time->take_host_timestamp();
+  }
+
+  result res = op.get_launcher().invoke(backend_id::vk, this, cap, node.get());
+
+  if (_profiling && _profiling->finish_time) {
+    _profiling->finish_time->take_host_timestamp();
+  }
+
+  // Enforces ordering for commands which depend on this
+  const uint64_t signal_value = submit_batch(nullptr);
+
+  // We set profiling wait values so that `event::get_profiling_info()` blocks
+  // until command completion. This does not affect the value of the timestamp
+  // but gives consistent behavior for this API call with other command types.
+  set_profiling_wait_value(signal_value);
+  return res;
 }
 
 result vk_queue::submit_prefetch(prefetch_operation &op,
@@ -821,10 +875,7 @@ device_id vk_queue::get_device() const {
 }
 
 void *vk_queue::get_native_type() const {
-  assert(false && "not implemented");
-  HIPSYCL_DEBUG_WARNING << "vk_queue::get_native_type() not implemented"
-                        << std::endl;
-  return nullptr;
+  return const_cast<sycl::ext::acpp::vk_queue_native_handle *>(&_native_handle);
 }
 
 result vk_queue::submit_sscp_kernel_from_code_object(

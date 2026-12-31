@@ -92,7 +92,12 @@ private:
   vk::CommandBuffer get_command_buffer();
   void retire_finished_cmd_bufs();
 
+  void set_profiling_wait_value(uint64_t value);
   void submit_command_buffer(vk::CommandBuffer &cmd_buf);
+  uint64_t submit_batch(const vk::CommandBuffer *cmd_buf);
+  result
+  submit_custom_operation(kernel_operation &op, const dag_node_ptr &node,
+                          const rt::backend_kernel_launch_capabilities &cap);
 
   vk_alloc_info *find_or_create_allocation(vk::DeviceAddress ptr,
                                            std::size_t size);
@@ -111,6 +116,7 @@ private:
   vk_hardware_manager *_hw_manager;
   const std::size_t _device_index;
   vk_hardware_context *_dev_ctx;
+  sycl::ext::acpp::vk_queue_native_handle _native_handle{};
 
   // Members for command submission
   uint32_t _cmd_buf_alloc_size =

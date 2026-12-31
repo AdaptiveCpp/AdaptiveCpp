@@ -411,7 +411,26 @@ result cuda_queue::submit_kernel(kernel_operation &op, const dag_node_ptr& node)
   cap.provide_sscp_invoker(&_sscp_code_object_invoker);
   
   cuda_instrumentation_guard instrumentation{this, op, node.get()};
-  return op.get_launcher().invoke(backend_id::cuda, this, cap, node.get());
+  const bool check_launch_error = !op.get_launcher().is_custom_operation();
+  if (check_launch_error) {
+    // Clear any stale non-sticky error before launching so only errors from
+    // this kernel launch are reported.
+    (void)cudaGetLastError();
+  }
+  result res = op.get_launcher().invoke(backend_id::cuda, this, cap, node.get());
+  if (!res.is_success()) {
+    return res;
+  }
+
+  if (check_launch_error) {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+      return make_error(__acpp_here(),
+                        error_info{"cuda_queue: Kernel launch failed",
+                                   error_code{"CUDA", static_cast<int>(err)}});
+    }
+  }
+  return make_success();
 }
 
 result cuda_queue::submit_prefetch(prefetch_operation& op, const dag_node_ptr& node) {
